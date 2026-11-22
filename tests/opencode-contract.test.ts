@@ -13,7 +13,11 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { ClineExecutor, extractSessionId } from "../src/agent/cline.js";
 import type { ProcessRunner } from "../src/agent/launcher.js";
-import { EXPECTED_OPENCODE_VERSION, OpenCodeExecutor } from "../src/agent/opencode.js";
+import {
+  EXPECTED_OPENCODE_VERSION,
+  OpenCodeExecutor,
+  OpenCodeProcessStartError,
+} from "../src/agent/opencode.js";
 import { isOpenCodeAgentRuntimeId } from "../src/agent/materialize.js";
 import type { AgentRunOptions } from "../src/types.js";
 import { AgentVersionError } from "../src/agent/cline.js";
@@ -69,6 +73,7 @@ test("OpenCode executor builds the v2 argv with #variant carrying the effort tie
   let attachedPrompt = "";
   const runner: ProcessRunner = (binary, args, runOptions) => {
     calls.push([binary, args, runOptions]);
+    if (args[0] === "api") return okResult("{}");
     const fileIndex = args.indexOf("--file");
     assert.notEqual(fileIndex, -1);
     attachedPrompt = readFileSync(args[fileIndex + 1]!, "utf8");
@@ -78,8 +83,13 @@ test("OpenCode executor builds the v2 argv with #variant carrying the effort tie
   const opts = options(root, { dataDir: relative(process.cwd(), join(root, "attempt-data")) });
   const result = await new OpenCodeExecutor("opencode-test", runner).run(opts);
 
-  assert.equal(calls.length, 1);
-  const [binary, args, runOptions] = calls[0]!;
+  assert.equal(calls.length, 2);
+  const [binary, args, runOptions] = calls[1]!;
+  assert.deepEqual(calls[0], [
+    binary,
+    ["api", "GET", "/api/session/active"],
+    { cwd: runOptions.cwd, env: runOptions.env, timeoutMs: 15_000, signal: opts.signal },
+  ]);
   assert.equal(binary, "opencode-test");
   assert.equal(new OpenCodeExecutor().usesSharedCredentials, true);
   assert.deepEqual(args, [
@@ -99,6 +109,23 @@ test("OpenCode executor builds the v2 argv with #variant carrying the effort tie
   assert.equal(runOptions.cwd, opts.cwd);
   assert.equal(runOptions.timeoutMs, 45_000);
   assert.equal(result.sessionId, "ses_f9a8db611ffebnXFRCbFX8r5qf");
+});
+
+test("OpenCode does not launch an attempt if the shared service is unavailable", async () => {
+  const root = mkdtempSync(join(tmpdir(), "gremlyn-opencode-service-"));
+  const opts = options(root, { timeoutSec: 3 });
+  const calls: string[][] = [];
+  const runner: ProcessRunner = async (_binary, args, runOptions) => {
+    calls.push([...args]);
+    assert.equal(runOptions.timeoutMs, 3_000);
+    return { ...(await okResult()), exitCode: 1, timedOut: true };
+  };
+  const executor = new OpenCodeExecutor("opencode-test", runner);
+  await assert.rejects(executor.run(opts), {
+    name: OpenCodeProcessStartError.name,
+    code: "SERVICE_NOT_READY",
+  });
+  assert.deepEqual(calls, [["api", "GET", "/api/session/active"]]);
 });
 
 test("OpenCode omits #variant for the none effort tier", async () => {
@@ -134,7 +161,7 @@ test("OpenCode ignores provider entirely: no -P argument on the argv", async () 
 test("OpenCode's #variant and bare --thinking cannot be crossed with Cline's --thinking <tier>", async () => {
   const openCodeArgs: string[][] = [];
   const openCodeRunner: ProcessRunner = (_binary, args) => {
-    openCodeArgs.push([...args]);
+    if (args[0] === "run") openCodeArgs.push([...args]);
     return okResult();
   };
   const clineArgs: string[][] = [];
@@ -214,12 +241,14 @@ test("OpenCode selects a captured primary with --agent only for a managed attemp
   const managedArgs: string[][] = [];
   const attachedPrompts: string[] = [];
   const managedRunner: ProcessRunner = (_binary, args) => {
+    if (args[0] === "api") return okResult("{}");
     managedArgs.push([...args]);
     attachedPrompts.push(readFileSync(args[args.indexOf("--file") + 1]!, "utf8"));
     return okResult(REAL_STREAM_TEXT);
   };
   const plainArgs: string[][] = [];
   const plainRunner: ProcessRunner = (_binary, args) => {
+    if (args[0] === "api") return okResult("{}");
     plainArgs.push([...args]);
     attachedPrompts.push(readFileSync(args[args.indexOf("--file") + 1]!, "utf8"));
     return okResult(REAL_STREAM_TEXT);
@@ -292,7 +321,7 @@ test("Cline argv is byte-identical when a captured primary id is supplied", asyn
 test("explicit native/default/managed intents preserve separate argv contracts", async () => {
   const calls: Parameters<ProcessRunner>[] = [];
   const runner: ProcessRunner = (binary, args, runOptions) => {
-    calls.push([binary, args, runOptions]);
+    if (args[0] === "run") calls.push([binary, args, runOptions]);
     return okResult(REAL_STREAM_TEXT);
   };
   const root = mkdtempSync(join(tmpdir(), "gremlyn-native-contract-"));
@@ -400,7 +429,7 @@ test("executor-resolved worker preserves alias binary/cwd/environment/runner for
     executor.run({ ...opts, openCodeWorker: { ...worker, binary: "opencode" } }),
     OpenCodeAgentSelectionError,
   );
-  assert.equal(calls.length, 1, "mismatched discovery context never spawns");
+  assert.equal(calls.length, 2, "mismatched discovery context never spawns");
 });
 
 test("OpenCode fails closed on an invalid captured primary agent id before spawning", async () => {

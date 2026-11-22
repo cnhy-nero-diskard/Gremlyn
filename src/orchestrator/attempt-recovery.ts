@@ -313,6 +313,19 @@ export function isAttemptQuarantined(attemptDataDir: string): boolean {
   return readAttemptRecoveryRecord(attemptDataDir)?.status !== "recovered";
 }
 
+/** Recovery retires the journal, so its audit entry is the durable proof. */
+export function hasRecoveredAttempt(db: Database.Database, attemptId: number): boolean {
+  const latest = db
+    .prepare(
+      `SELECT effect FROM operator_actions
+       WHERE action = 'attempt-recovery'
+         AND json_extract(CASE WHEN json_valid(detail) THEN detail END, '$.attemptId') = ?
+       ORDER BY id DESC LIMIT 1`,
+    )
+    .get(attemptId) as { effect: string | null } | undefined;
+  return latest?.effect === "recovered";
+}
+
 /**
  * Every readable quarantine record naming `workspacePath`. Unreadable records
  * are handled by the attempt-specific gate; the workspace-level gate uses only

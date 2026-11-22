@@ -23,7 +23,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentInventoryReader, AgentInventoryRecord } from "../src/agent/agent-inventory.js";
@@ -42,6 +42,7 @@ import type {
 import { FixtureGitHubClient } from "../src/github/fixture.js";
 import { createDefaultCommandRegistry } from "../src/ingest/commands.js";
 import { Logger, type LogFields } from "../src/log/logger.js";
+import { recoverStaleManagedAttempts } from "../src/orchestrator/attempt-recovery.js";
 import { StageFailure } from "../src/orchestrator/failures.js";
 import {
   createStoreDelegationSink,
@@ -704,15 +705,17 @@ test("default source omits an explicit primary and still settles its tree", asyn
   data.store.close();
 });
 
-test("a live native descendant blocks retry and publication and preserves ownership evidence", async () => {
+test("a live descendant blocks retry until recovery proves the retained edits can be resumed", async () => {
   const data = await setupNative({
     behaviors: [
-      { sessionId: "ses_native", exitCode: 1 },
-      { sessionId: "ses_native_2", edits: { "should-not.txt": "no\n" } },
+      { sessionId: "ses_native", exitCode: 1, edits: { "retained.txt": "keep\n" } },
+      { sessionId: "ses_native_2" },
     ],
     retries: 3,
+    timeoutSec: 1,
   });
   data.session.addParent("ses_native", data.workspace);
+  data.session.addParent("ses_native_2", data.workspace);
   data.session.addChild("ses_native", "ses_child", { running: true });
   data.session.interruptSettles = false;
   const queued = await resolveEvent(data);
@@ -723,12 +726,37 @@ test("a live native descendant blocks retry and publication and preserves owners
   const row = attemptRow(data, queued.attemptId);
   assert.equal(row.failure_reason, "managed-child-unsettled");
   assert.equal(await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch), data.initialSha);
-  assert.equal(existsSync(join(data.workspace, "should-not.txt")), false);
   // The durable ownership journal stays unresolved for recovery.
   const attemptDir = join(data.dataDir, "attempts", String(queued.attemptId));
   assert.equal(existsSync(opencodeOwnershipPath(attemptDir)), true);
   const journal = readOpenCodeOwnership(attemptDir);
   assert.equal(journal?.invocations[0]?.settled, false);
+
+  const blocked = await data.orchestrator.retry(queued.jobId);
+  await assert.rejects(blocked.completed, { reason: "workspace-quarantined" });
+  assert.equal(data.executor.runs.length, 1);
+
+  data.session.finish("ses_child");
+  const recovery = await recoverStaleManagedAttempts({
+    dataDir: data.dataDir,
+    db: data.store.db,
+    actions: new OperatorActionStore(data.store.db),
+    resolveWorker: () => ({ cwd: data.workspace, env: {} }),
+    sessionHttp: () => data.session,
+  });
+  assert.deepEqual(
+    recovery.recovered.map((attempt) => attempt.attemptId),
+    [queued.attemptId],
+  );
+
+  const retried = await data.orchestrator.retry(queued.jobId);
+  assert.equal((await retried.completed).kind, "completed");
+  assert.equal(attemptRow(data, retried.attemptId).outcome, "succeeded");
+  assert.equal(readFileSync(join(data.workspace, "retained.txt"), "utf8"), "keep\n");
+  assert.notEqual(
+    await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch),
+    data.initialSha,
+  );
   data.store.close();
 });
 
@@ -787,7 +815,8 @@ test("an already-spawned EPIPE without a parent id remains unresolved and quaran
     pid: 12345,
     signal: undefined,
   };
-  const runner: ProcessRunner = async () => spawnedFailure;
+  const runner: ProcessRunner = async (_binary, args) =>
+    args[0] === "api" ? { ...spawnedFailure, stdout: "{}", exitCode: 0 } : spawnedFailure;
   const data = await setupNative({ executor: new OpenCodeExecutor("opencode", runner) });
   const queued = await resolveEvent(data);
   await assert.rejects(() => queued.completed);
@@ -915,6 +944,9 @@ test("two repository aliases run their own captured native ids across retry, res
   const alphaSessions = ["ses_alpha_1", "ses_alpha_2"];
   let alphaCalls = 0;
   const alphaRunner: ProcessRunner = async (_binary, args, options) => {
+    if (args[0] === "api") {
+      return { stdout: "{}", stderr: "", exitCode: 0, timedOut: false, isCanceled: false };
+    }
     const sessionId = alphaSessions[Math.min(alphaCalls, alphaSessions.length - 1)]!;
     const fail = alphaCalls === 0;
     alphaCalls += 1;
@@ -931,6 +963,9 @@ test("two repository aliases run their own captured native ids across retry, res
     };
   };
   const betaRunner: ProcessRunner = async (_binary, args, options) => {
+    if (args[0] === "api") {
+      return { stdout: "{}", stderr: "", exitCode: 0, timedOut: false, isCanceled: false };
+    }
     if (options.cwd !== undefined) {
       writeFileSync(join(options.cwd, "resolved.txt"), "resolved\n", "utf8");
     }
