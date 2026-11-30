@@ -108,6 +108,11 @@ Think freely. When insights crystallize, you might offer:
 - "This feels solid enough to start a change. Want me to create a proposal?"
 - Or keep exploring - no pressure to formalize
 
+If the user asks to capture the exploration as a new change:
+
+1. Read the repository's `openspec/config.yaml` and follow `rules.proposal` to generate `<name>`. Run `openspec new change "<name>"`, keeping the selected `--store <id>` when applicable. If the user only asked to start the change, show its status and stop there.
+2. Run `openspec status --change "<name>" --json` and capture the requested artifacts in dependency order. Run `openspec instructions "<artifact-id>" --change "<name>" --json` for each artifact and follow its template, instructions, and project rules. Keep the selected store on both commands.
+
 ### When a change exists
 
 If the user mentions a change or you detect one is relevant:
