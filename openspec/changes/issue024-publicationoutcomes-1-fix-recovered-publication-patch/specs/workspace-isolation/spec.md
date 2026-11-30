@@ -254,40 +254,49 @@ state, has diverged from admissible remote history, or is not a valid git checko
 workspace contents.
 
 Recovery from such a state SHALL require an explicit operator action, except that
-an explicit retry MAY resume retained edits from a previous attempt of the same job
-when all of the following hold:
+an explicit retry MAY resume recorded uncommitted edits from an eligible previous
+attempt of the same job through either ordinary dirty-resume admission or
+retained-base dirty-resume admission. Both paths require that the prior attempt
+was interrupted, cancelled, ended abruptly while running (a timeout or nonzero
+agent exit), or was blocked from publishing because validation failed; that it
+recorded uncommitted changes; and that its deterministic workspace path, expected
+branch, and same-job provenance still match. The workspace SHALL have no
+unresolved invocation or quarantine; workspace ownership and provenance SHALL be
+established; it SHALL be on the expected branch and have no conflicts or unmerged
+entries. The actual local HEAD SHALL equal that attempt's exact recorded prepared
+local SHA.
 
-- the previous attempt was interrupted, cancelled, ended abruptly while running
-  (a timeout or a nonzero agent exit), or was blocked from publishing because its
-  validation commands failed;
-- that attempt recorded uncommitted changes, and its deterministic workspace path
-  and expected branch still match;
-- the actual local HEAD equals the exact prepared local SHA recorded by that
-  attempt and that SHA is the exact latest eligible tip in the same job's durable
-  retained-work lineage;
-- after fetching, the current remote SHA is recorded as a lineage baseline or its
-  verified history contains a recorded lineage SHA; the prepared local SHA and
-  observed remote SHA SHALL be recorded and checked separately, and their
-  difference alone SHALL NOT make the local workspace diverged;
-- workspace ownership and provenance are established, no unresolved invocation
-  or quarantine blocks access, and the workspace is on the expected branch with
-  no conflicts or unmerged entries.
+Ordinary dirty-resume admission does not require retained-commit lineage. It SHALL
+be allowed only when the recorded prepared SHA P, the current pull-request head,
+and the independently fetched authoritative remote SHA B all match exactly, and
+the workspace remains at P. For legacy attempts whose new recovery-lineage fields
+are absent or null, the system SHALL use only the pre-existing recorded prepared
+head, workspace path, branch, same-job provenance, and eligible outcome for this
+ordinary path. Missing legacy lineage fields SHALL NOT be treated as proof of
+retained-commit provenance or admit a retained-base retry.
 
-For this admission, the prepared local SHA R is the base against which dirty
-workspace edits are resumed; the observed remote SHA B is the separately fetched
-remote state used for lineage admission and later reconciliation. A remote move
-does not authorize refreshing or merging B over the dirty workspace during
-preparation. The retry SHALL preserve the edits on R, then use the normal
-publication/reconciliation path and freshly inspect and validate any resulting
-tree. A mismatch, ambiguous lineage, unrelated job, failed ownership check,
-conflict, or quarantine SHALL continue to fail closed and preserve the work.
+Retained-base dirty-resume admission has additional requirements: the prepared
+local SHA R SHALL be the exact latest eligible tip in that same job's durable
+retained-work lineage, and the separately fetched remote SHA B SHALL either be a
+recorded lineage baseline or have verified history containing a recorded lineage
+SHA. R and B SHALL be recorded and checked separately; their difference alone
+does not make the workspace diverged, but a remote move does not authorize
+refreshing or merging B over dirty edits during preparation. After admission, the
+retry preserves the edits on R and uses the normal publication/reconciliation
+path, with fresh inspection and validation of any resulting tree.
 
-Edits left by a validation failure are admitted on the same basis as the other
-cases and not as an exception to them: they were produced by this job's own agent,
-in this workspace, against the exact prepared local SHA. No other publishing
-failure SHALL be admitted. A blocked publication that retained nothing, whose
-lineage or ownership cannot be established, or that found the workspace
-inconsistent SHALL continue to halt the retry.
+If ordinary admission does not match because the current pull-request head has
+moved from P, the system SHALL NOT resume those edits as retained work. It SHALL
+preserve the existing guarded quarantine-and-refresh behavior for eligible
+stranded ordinary edits when fetched remote state matches the refreshed head and
+no protected local commit tip would be lost; otherwise it fails closed and
+preserves the workspace. A remote mismatch without a matching refreshed
+pull-request head SHALL NOT authorize ordinary resume or refresh over dirty edits.
+A mismatch, ambiguous lineage, unrelated job, failed ownership check, conflict,
+or quarantine SHALL fail closed without discarding work. Validation failures are
+eligible only under the applicable ordinary or retained-base path above; no other
+publishing failure SHALL be admitted. A blocked publication that retained
+nothing or found the workspace inconsistent SHALL continue to halt the retry.
 
 #### Scenario: Leftover modifications without an abrupt-run retry
 
@@ -298,16 +307,51 @@ inconsistent SHALL continue to halt the retry.
 
 #### Scenario: Retry resumes an attempt that failed validation
 
-- **WHEN** a retry follows a validation-failed attempt that made fresh
-  uncommitted edits on retained local tip R, the workspace HEAD remains exactly
-  R, the latest eligible same-job lineage tip is R, and the current remote SHA B
-  is admitted by the lineage checks, whether or not B differs from R
+- **WHEN** an ordinary first attempt prepared at B leaves uncommitted edits after
+  validation fails without creating or pushing a commit, and an explicit retry
+  finds the same job, recorded workspace and branch, workspace HEAD B, and current
+  pull-request and authoritative remote heads both still B
+- **THEN** the retry resumes those edits without requiring retained-work lineage,
+  does not refresh the dirty workspace, and freshly inspects and validates the
+  resulting tree under the normal publication rules
+
+#### Scenario: Retry resumes an abruptly ended attempt
+
+- **WHEN** an eligible ordinary attempt is interrupted or cancelled after
+  recording uncommitted edits at prepared SHA B, and the explicit same-job retry
+  finds the recorded workspace and branch unchanged with current pull-request and
+  authoritative remote heads still at B
+- **THEN** the retry resumes the edits on B without requiring retained-work
+  lineage, while retaining the ownership, quiescence, conflict, quarantine, and
+  publication checks
+
+#### Scenario: Migrated legacy row admits only ordinary dirty resume
+
+- **WHEN** an eligible migrated attempt has null new lineage fields but its
+  pre-existing prepared SHA, workspace path, branch, and same-job provenance match
+  an ordinary dirty workspace at unchanged pull-request and remote head B
+- **THEN** the retry may resume the edits through ordinary admission using those
+  pre-existing facts, but SHALL NOT infer that the row proves any retained-commit
+  lineage or admit a retained-base resume
+
+#### Scenario: Retained-base dirty retry keeps local R separate from remote B
+
+- **WHEN** a validation-failed retry has uncommitted edits on the exact latest
+  eligible same-job lineage tip R, the workspace HEAD remains R, and current
+  remote SHA B is admitted by the lineage checks, whether or not B differs from R
 - **THEN** the retry keeps the edits on R, records R and B separately, and runs
   against the retained workspace without refreshing it to B; the existing
   same-job, ownership, conflict, quarantine, and current-remote checks remain in
   force
 
-#### Scenario: Retry resumes an abruptly ended attempt
+#### Scenario: Unrelated job cannot resume dirty edits
+
+- **WHEN** a retry for another job encounters dirty edits whose recorded attempt,
+  workspace provenance, or eligible outcome belongs to a different job
+- **THEN** it fails with the unexpected-state reason, preserves the edits, and
+  does not run the agent or infer retained-work lineage
+
+#### Scenario: Retained-base retry resumes an abruptly ended attempt
 
 - **WHEN** an explicit retry follows an interrupted, cancelled, or abruptly ended
   running attempt, and its exact prepared local SHA remains the latest eligible
@@ -324,13 +368,14 @@ inconsistent SHALL continue to halt the retry.
 
 #### Scenario: Retry after a moved head quarantines stranded work and refreshes
 
-- **WHEN** a retry follows a `head-changed` failure or validation failure on a
-  superseded PR head, the workspace is on the expected branch without conflicts,
-  the edits do not meet same-job retained-lineage admission, and there is no
-  protected local commit tip that would be lost by the guarded reset
+- **WHEN** an ordinary dirty retry follows a `head-changed` failure or validation
+  failure on a superseded PR head, the workspace is on the expected branch
+  without conflicts, fetched remote state matches the refreshed PR head, and no
+  protected local commit tip would be lost by the guarded reset
 - **THEN** the system fetches remote state, preserves the stranded edits as a
   recorded quarantine artifact, resets only through the guarded reset path, and
-  runs the agent on the current head
+  runs the agent on the current head rather than treating the edits as retained
+  lineage
 
 #### Scenario: Conflicted workspace
 
