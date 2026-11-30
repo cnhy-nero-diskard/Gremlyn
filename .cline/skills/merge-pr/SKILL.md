@@ -1,6 +1,6 @@
 ---
 name: merge-pr
-description: Merge a GitHub pull request into master, gated on its associated OpenSpec change being synced and archived (skippable when the unarchive was deliberate). Also handles semver bumps (major/minor/patch) by checking out master and running the bump-tag script. Use when the user asks to merge a PR, wants to pick from open PRs, or requests a version bump/release.
+description: Merge a GitHub pull request into the repository's default branch, gated on its associated OpenSpec change being synced and archived (skippable when the unarchive was deliberate). Also handles semver bumps (major/minor/patch) from the default branch. Use when the user asks to merge a PR, wants to pick from open PRs, or requests a version bump/release.
 allowed-tools: Bash(git:*), Bash(gh:*), Bash(openspec:*), Bash(powershell:*)
 license: MIT
 compatibility: Requires gh CLI (authenticated), openspec CLI, and Git.
@@ -11,16 +11,27 @@ metadata:
 
 # Merge PR
 
-Merge a GitHub pull request into `master`, after making sure its associated OpenSpec
-change is synced and archived. Also handles semver bumps.
+Merge a GitHub pull request into the repository's default branch after making sure
+its associated OpenSpec change is synced and archived. Also handles semver bumps.
+
+## Resolve the default branch
+
+Query GitHub instead of assuming a branch name:
+
+```bash
+gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name'
+```
+
+For a PR URL, pass its base repository as `OWNER/REPO` to `gh repo view`.
+If the lookup fails or returns no branch, stop and report the issue; do not guess.
 
 ## Overview
 
 Two independent operations:
 
 - **Merge a PR** — resolve the PR, gate on OpenSpec sync + archive (skippable when the
-  unarchive was deliberate), then merge into `master`.
-- **Bump a version** — check out `master`, run the bump-tag script for a
+  unarchive was deliberate), then merge into the default branch.
+- **Bump a version** — check out the default branch, run the bump-tag script for a
   major/minor/patch bump.
 
 ## Mode A — Merge a PR
@@ -34,6 +45,9 @@ Two independent operations:
   ```
   and present the open PRs (number, title, branch) for the user to choose.
   **Do not guess or auto-select a PR.**
+- Read the selected PR's `baseRefName` with `gh pr view`. If it matches the
+  repository's default branch, continue without asking, regardless of its name.
+  If it differs, stop and report both names. Do not merge or retarget the PR.
 
 ### 2. Resolve the associated OpenSpec change
 
@@ -86,29 +100,33 @@ git commit -m "chore: archive <name> change"
 git push
 ```
 
-### 4. Merge (queue behind CI)
+### 4. Merge (honor branch protections)
 
-`master` enforces required CI status checks with auto-merge enabled, so queue the
-merge rather than merging immediately — GitHub then waits for every required check:
+Refresh the PR's base, head SHA, merge state and checks immediately before merging.
+Confirm that the base is still the default branch and the remote head matches the
+commit reviewed after the sync/archive gate. Review `gh pr checks <PR>` and the
+repository's auto-merge setting (`allow_auto_merge` from `gh api repos/OWNER/REPO`).
 
 ```bash
-gh pr merge <number> --auto --merge --delete-branch
+gh pr merge <PR> --auto --merge --match-head-commit <verified-head-sha>
 ```
 
 - Use `--squash` or `--rebase` instead of `--merge` only if the user asks.
-- The base branch is `master` (this repo's default branch).
-- Before queueing, review CI state with `gh pr checks <number>`; after queueing,
-  report that auto-merge is pending — GitHub merges automatically once every
-  required check passes.
-- If any required check fails, the PR stays blocked: report the failure instead of
-  retrying with an immediate (non-`--auto`) merge.
+- If a required check failed, stop and report it. Otherwise, use the command above
+  when auto-merge is enabled.
+- If auto-merge is disabled, use the same command without `--auto` only when GitHub
+  reports `mergeStateStatus: CLEAN` and all reported checks have passed or been
+  skipped (or GitHub explicitly reports no checks). Stop on pending checks,
+  uncertainty, or any merge blocker. Never bypass branch protections or change
+  repository settings to merge.
+- Verify the PR state and report whether it merged, is queued, or is blocked.
 
 ## Mode B — Bump a version
 
-1. Ensure a clean working tree, then:
+1. Resolve the default branch, ensure a clean working tree, then:
    ```bash
-   git checkout master
-   git pull --ff-only
+   git checkout <default-branch>
+   git pull --ff-only origin <default-branch>
    ```
 2. Run the bump script (Windows PowerShell or WSL/bash):
    ```powershell
@@ -127,9 +145,8 @@ gh pr merge <number> --auto --merge --delete-branch
 - Never sync/archive or merge on a stale head branch; always fetch + `--ff-only` first, and stop if the branch diverged.
 - Do not skip the sync + archive gate unless the prompt explicitly marks the unarchive
   as deliberate.
-- Always target `master`; never merge into a feature branch.
+- Only merge PRs whose base matches the resolved default branch.
 - Do not force-push, delete remote branches, or rewrite history.
-- If the working tree is dirty, stop and ask before checking out `master`.
+- If the working tree is dirty, stop and ask before checking out the default branch.
 - Report clearly what was synced, archived, merged, or tagged.
-- Always queue merges with `--auto` — it merges at once when CI is already green;
-  never merge without it to sidestep pending CI.
+- Never use an immediate merge to sidestep CI, review, or merge-queue requirements.
