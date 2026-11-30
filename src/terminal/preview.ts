@@ -176,7 +176,7 @@ export class TerminalPeek {
   private nextRead = -Infinity;
   private snapshot: PreviewSnapshot | undefined;
   private readError: "unavailable" | "oversized" | undefined;
-  private pausedAt: number | undefined;
+  private paused: { cursor: number; events: PreviewEvent[] } | undefined;
   private pauseGap = false;
   private selectionGeneration = 0;
 
@@ -192,14 +192,14 @@ export class TerminalPeek {
     this.target = session;
     this.snapshot = undefined;
     this.readError = undefined;
-    this.pausedAt = undefined;
+    this.paused = undefined;
     this.pauseGap = false;
   }
 
   toggleFollow(): void {
     if (!this.open) return;
-    this.pausedAt =
-      this.pausedAt === undefined ? (this.snapshot?.events.at(-1)?.seq ?? 0) : undefined;
+    const events = this.snapshot?.events ?? [];
+    this.paused = this.paused === undefined ? { cursor: events.at(-1)?.seq ?? 0, events } : undefined;
     this.pauseGap = false;
   }
 
@@ -224,8 +224,11 @@ export class TerminalPeek {
         this.snapshot = result;
         this.readError = undefined;
         const first = result.events[0]?.seq ?? result.firstSeq;
-        if (this.pausedAt !== undefined && this.pausedAt > 0 && first > this.pausedAt) {
-          this.pausedAt = result.events.at(-1)?.seq ?? result.lastSeq;
+        if (this.paused && this.paused.cursor > 0 && first > this.paused.cursor) {
+          this.paused = {
+            cursor: result.events.at(-1)?.seq ?? result.lastSeq,
+            events: result.events,
+          };
           this.pauseGap = true;
         }
       })
@@ -244,11 +247,8 @@ export class TerminalPeek {
       budget <= 0
     )
       return [];
-    const events = this.snapshot?.events ?? [];
-    const pausedAt = this.pausedAt;
-    const visible =
-      pausedAt === undefined ? events : events.filter((event) => event.seq <= pausedAt);
-    const status = pausedAt === undefined ? "Following" : "Paused";
+    const visible = this.paused?.events ?? this.snapshot?.events ?? [];
+    const status = this.paused === undefined ? "Following" : "Paused";
     const notices: string[] = [];
     if (session.role === "child") notices.push("Output unavailable");
     if (this.pauseGap) notices.push("Paused output evicted");
@@ -261,7 +261,7 @@ export class TerminalPeek {
       notices.push("Coverage gap");
     if (visible.length === 0 && session.role === "parent") {
       notices.push(
-        pausedAt === 0
+        this.paused?.cursor === 0
           ? "No output at pause"
           : this.snapshot === undefined &&
               this.readError === undefined &&

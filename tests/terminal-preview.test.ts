@@ -263,22 +263,29 @@ test("pause pins the selected tail, reports eviction and resumes without replay 
     return peek.lines(session, 6);
   };
 
-  await write([block(1, "pinned output")]);
+  const burst = Array.from({ length: PREVIEW_EVENT_LIMIT + 3 }, (_, i) =>
+    block(i + 1, `event ${i + 1}`),
+  );
+  const pinned = ["event 1", "event 2", "event 3"];
+  await write(burst.slice(0, 3));
   await refresh(parent, 0);
   assert.equal(reads, 0, "collapsed peeks make no reads");
   peek.select(parent);
-  assert.deepEqual(await refresh(parent, 0), ["Following", "pinned output"]);
+  assert.deepEqual(await refresh(parent, 0), ["Following", ...pinned]);
   peek.toggleFollow();
-  await write([block(1, "pinned output"), block(2, "new event")]);
+  await write(burst.slice(0, 4));
   await refresh(parent, 5);
   assert.equal(reads, 1, "keypresses cannot exceed the read cadence");
-  assert.deepEqual(await refresh(parent, PREVIEW_INTERVAL_MS), ["Paused", "pinned output"]);
+  assert.deepEqual(await refresh(parent, PREVIEW_INTERVAL_MS), ["Paused", ...pinned]);
 
-  const burst = Array.from({ length: PREVIEW_EVENT_LIMIT + 4 }, (_, i) =>
-    block(i + 1, `event ${i + 1}`),
-  );
+  for (const evictedCount of [1, 2]) {
+    await write(burst.slice(0, PREVIEW_EVENT_LIMIT + evictedCount));
+    const partial = await refresh(parent, (evictedCount + 1) * PREVIEW_INTERVAL_MS);
+    assert.equal(partial[0], "Paused | Output truncated");
+    assert.deepEqual(partial.slice(1), pinned);
+  }
   await write(burst);
-  const evicted = await refresh(parent, 2 * PREVIEW_INTERVAL_MS);
+  const evicted = await refresh(parent, 4 * PREVIEW_INTERVAL_MS);
   assert.match(evicted[0]!, /Paused output evicted/);
   assert.match(evicted.at(-1)!, new RegExp(`event ${burst.length}$`));
   peek.toggleFollow();
@@ -287,12 +294,12 @@ test("pause pins the selected tail, reports eviction and resumes without replay 
   await write([block(1, "second session only", other)], other);
   peek.select(other);
   assert.deepEqual(peek.lines(parent, 6), []);
-  assert.deepEqual(await refresh(other, 3 * PREVIEW_INTERVAL_MS), [
+  assert.deepEqual(await refresh(other, 5 * PREVIEW_INTERVAL_MS), [
     "Following",
     "second session only",
   ]);
   peek.select();
-  assert.deepEqual(await refresh(other, 4 * PREVIEW_INTERVAL_MS), []);
+  assert.deepEqual(await refresh(other, 6 * PREVIEW_INTERVAL_MS), []);
 });
 
 test("a pending snapshot read is coalesced across refreshes and discarded after selection changes", async (t) => {
