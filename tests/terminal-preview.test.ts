@@ -144,7 +144,7 @@ test("missing, oversized, partial or reordered snapshots degrade and a reconnect
   assert.equal(await readTerminalPreview(dataDir, parent, []), "unavailable");
   let read: ReturnType<typeof readTerminalPreview> | undefined;
   const peek = new TerminalPeek((session) => (read = readTerminalPreview(dataDir, session, [])));
-  peek.select(parent.key);
+  peek.select(parent);
   const refresh = async (at: number) => {
     peek.refresh(parent, at);
     await read;
@@ -201,7 +201,7 @@ test("pause pins the selected tail, reports eviction and resumes without replay 
   await write([block(1, "pinned output")]);
   await refresh(parent, 0);
   assert.equal(reads, 0, "collapsed peeks make no reads");
-  peek.select(parent.key);
+  peek.select(parent);
   assert.deepEqual(await refresh(parent, 0), ["Following", "pinned output"]);
   peek.toggleFollow();
   await write([block(1, "pinned output"), block(2, "new event")]);
@@ -220,7 +220,7 @@ test("pause pins the selected tail, reports eviction and resumes without replay 
   assert.match(peek.lines(parent, 6)[0]!, /^Following/);
 
   await write([block(1, "second session only", other)], other);
-  peek.select(other.key);
+  peek.select(other);
   assert.deepEqual(peek.lines(parent, 6), []);
   assert.deepEqual(await refresh(other, 3 * PREVIEW_INTERVAL_MS), [
     "Following",
@@ -244,9 +244,9 @@ test("a pending snapshot read is coalesced across refreshes and discarded after 
     reads.push(session.key);
     return (pending = blocked.then(() => readTerminalPreview(dataDir, session, [])));
   });
-  peek.select(parent.key);
+  peek.select(parent);
   peek.refresh(parent, 0);
-  peek.select(other.key);
+  peek.select(other);
   for (let i = 1; i <= 100; i++) peek.refresh(other, i * PREVIEW_INTERVAL_MS);
   assert.deepEqual(reads, [parent.key]);
   unblock();
@@ -258,4 +258,26 @@ test("a pending snapshot read is coalesced across refreshes and discarded after 
   await setImmediate();
   assert.deepEqual(reads, [parent.key, other.key]);
   assert.deepEqual(peek.lines(other, 6), ["Following", "second session output"]);
+});
+
+test("changing attribution discards stale preview data even when the selection key stays the same", async () => {
+  const unverified = { ...parent, sessionId: null };
+  const peek = new TerminalPeek(async () => ({
+    events: [{ seq: 1, line: "Formerly verified output" }],
+    firstSeq: 1,
+    lastSeq: 1,
+    truncated: false,
+    gap: false,
+  }));
+  peek.select(parent);
+  peek.refresh(parent, 0);
+  await setImmediate();
+  assert.deepEqual(peek.lines(parent, 6), ["Following", "Formerly verified output"]);
+
+  peek.select(unverified);
+  assert.equal(peek.open, true);
+  assert.deepEqual(peek.lines(unverified, 6), ["Following | Output unavailable"]);
+  assert.deepEqual(peek.lines(parent, 6), []);
+  peek.select(parent);
+  assert.deepEqual(peek.lines(parent, 6), ["Following | Waiting for output"]);
 });

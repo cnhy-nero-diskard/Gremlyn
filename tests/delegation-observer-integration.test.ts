@@ -645,7 +645,7 @@ test("the terminal shows independently observed child lifecycle when only the re
     const peek = new TerminalPeek(async (session) =>
       readTerminalChildLifecycle(data.store.db, session),
     );
-    peek.select(child.key);
+    peek.select(child);
     peek.refresh(child, Date.now());
     await setImmediate();
     const preview = peek.lines(child, 6).join("\n");

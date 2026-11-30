@@ -5,7 +5,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { setTimeout } from "node:timers/promises";
 import { writeActivity } from "../src/agent/activity.js";
 import { AnchoredRenderer } from "../src/terminal/renderer.js";
 import { TerminalPresentation, snapshotLines } from "../src/terminal/controller.js";
@@ -14,6 +13,7 @@ import { readTerminalSnapshot, type TerminalSnapshot } from "../src/terminal/pro
 import { Store } from "../src/store/db.js";
 import { JobStore } from "../src/store/jobs.js";
 import { recordDelegationObservation } from "../src/store/delegation-observations.js";
+import { waitFor } from "./helpers/delegation-integration.js";
 
 class FakeStream extends EventEmitter {
   isTTY = true;
@@ -643,7 +643,7 @@ test("help view puts the long read-only detail command on demand and no-color re
   }
 });
 
-test("the monitor keeps the selected attempt across resize, clears its peek on exit and supports input fallback", async (t) => {
+test("the monitor keeps the selected attempt and open peek when its identity is verified", async (t) => {
   const dataDir = mkdtempSync(join(tmpdir(), "gremlyn-terminal-select-"));
   const store = new Store({ dataDir, file: ":memory:" });
   const stream = new FakeStream();
@@ -671,6 +671,19 @@ test("the monitor keeps the selected attempt across resize, clears its peek on e
       .run().lastInsertRowid,
   );
   const jobsCreated: number[] = [];
+  const observeRoot = (attemptId: number, ordinal: number, sessionId: string) =>
+    assert.ok(
+      recordDelegationObservation(store.db, {
+        attemptId,
+        invocationOrdinal: ordinal,
+        sessionId,
+        rootSessionId: sessionId,
+        depth: 0,
+        sourceKind: "session-poll",
+        observedAt,
+        active: true,
+      }).ok,
+    );
   for (const number of [1, 2]) {
     const job = jobs.createJob({
       repoId,
@@ -696,18 +709,7 @@ test("the monitor keeps the selected attempt across resize, clears its peek on e
     });
     const sessionId = `ses_run${number}`;
     jobs.recordOpenCodeInvocationLaunch({ invocationId, parentSessionId: sessionId });
-    assert.ok(
-      recordDelegationObservation(store.db, {
-        attemptId,
-        invocationOrdinal: ordinal,
-        sessionId,
-        rootSessionId: sessionId,
-        depth: 0,
-        sourceKind: "session-poll",
-        observedAt,
-        active: true,
-      }).ok,
-    );
+    if (number === 2) observeRoot(attemptId, ordinal, sessionId);
     writeActivity(dataDir, attemptId, {
       updatedAt: observedAt,
       toolCalls: 0,
@@ -729,13 +731,16 @@ test("the monitor keeps the selected attempt across resize, clears its peek on e
       ],
     });
   }
-  const target = readTerminalSnapshot(store.db, {
-    now,
-    pollIntervalSec: 60,
-    readiness: "ready",
-    secrets: [],
-  }).rows.find((row) => row.pr === 1)?.primary;
-  assert.ok(target);
+  const readTarget = () =>
+    readTerminalSnapshot(store.db, {
+      now,
+      pollIntervalSec: 60,
+      readiness: "ready",
+      secrets: [],
+    }).rows.find((row) => row.pr === 1)?.primary;
+  const unverified = readTarget();
+  assert.ok(unverified);
+  assert.equal(unverified.sessionId, null);
 
   presentation.attach(store.db, 60, undefined, [repoId], dataDir);
   presentation.setSoundControlAvailable(false);
@@ -748,10 +753,22 @@ test("the monitor keeps the selected attempt across resize, clears its peek on e
   presentation.controlMonitor("next");
   now += 250;
   presentation.controlMonitor("peek");
+  assert.match(stream.output.join(""), /> Parent inv 1/);
+  assert.match(stream.output.join(""), /Following \| Output unavailable/);
+  assert.doesNotMatch(stream.output.join(""), /Run [12] narration/);
+
+  observeRoot(unverified.attemptId, unverified.invocationOrdinal!, "ses_run1");
+  const target = readTarget();
+  assert.ok(target);
+  assert.equal(target.key, unverified.key);
+  now += 1_000;
+  const verifiedAt = now;
+  const startedWaitingAt = Date.now();
+  await waitFor(() => {
+    now = verifiedAt + Date.now() - startedWaitingAt;
+    return stream.output.join("").includes("Run 1 narration");
+  }, { label: "verified narration in the open peek" });
   assert.match(stream.output.join(""), new RegExp(`> Parent ${target.reference}`));
-  now += 250;
-  await setTimeout(300);
-  assert.match(stream.output.join(""), /Run 1 narration/);
   assert.doesNotMatch(stream.output.join(""), /Run 2 narration/);
 
   const beforeResize = stream.output.length;

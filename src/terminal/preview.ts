@@ -171,7 +171,7 @@ export function readTerminalChildLifecycle(
 
 /** One selected peek and at most one asynchronous read, including across selection changes. */
 export class TerminalPeek {
-  private target: string | undefined;
+  private target: TerminalSession | undefined;
   private pending = false;
   private nextRead = -Infinity;
   private snapshot: PreviewSnapshot | undefined;
@@ -186,10 +186,10 @@ export class TerminalPeek {
     return this.target !== undefined;
   }
 
-  select(key?: string): void {
-    if (this.target === key) return;
+  select(session?: TerminalSession): void {
+    if (this.target?.key === session?.key && this.target?.sessionId === session?.sessionId) return;
     this.selectionGeneration += 1;
-    this.target = key;
+    this.target = session;
     this.snapshot = undefined;
     this.readError = undefined;
     this.pausedAt = undefined;
@@ -204,7 +204,13 @@ export class TerminalPeek {
   }
 
   refresh(session: TerminalSession, now: number): void {
-    if (this.target !== session.key || this.pending || now < this.nextRead) return;
+    if (
+      this.target?.key !== session.key ||
+      this.target.sessionId !== session.sessionId ||
+      this.pending ||
+      now < this.nextRead
+    )
+      return;
     const generation = this.selectionGeneration;
     this.pending = true;
     this.nextRead = now + PREVIEW_INTERVAL_MS;
@@ -232,7 +238,12 @@ export class TerminalPeek {
   }
 
   lines(session: TerminalSession, budget: number): string[] {
-    if (!this.open || this.target !== session.key || budget <= 0) return [];
+    if (
+      this.target?.key !== session.key ||
+      this.target.sessionId !== session.sessionId ||
+      budget <= 0
+    )
+      return [];
     const events = this.snapshot?.events ?? [];
     const pausedAt = this.pausedAt;
     const visible =

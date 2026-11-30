@@ -497,9 +497,10 @@ function projectSession(
     (initial.agentId !== undefined || initial.model !== undefined
       ? (primary?.parent_session_id ?? null)
       : null);
-  const key = createHash("sha256")
-    .update(JSON.stringify([job.id, attemptId, ordinal, sessionId]))
-    .digest("hex");
+  const sessionHash = (id: string | null): string =>
+    createHash("sha256").update(JSON.stringify([job.id, attemptId, ordinal, id])).digest("hex");
+  const reference = sessionHash(sessionId);
+  const key = role === "parent" && sessionId !== null ? sessionHash(null) : reference;
   const observationAgeSec = ageSeconds(node?.lastObservedAt, now);
   const stale = node !== null && observationAgeSec !== null && isDelegationNodeStale(node, { now });
   const connected = coverage?.transportState === "ok" || coverage?.transportState === "degraded";
@@ -535,8 +536,7 @@ function projectSession(
   const sourceAge = ageSeconds(node?.sourceUpdatedAt, now);
   return {
     key,
-    reference:
-      sessionId !== null ? key.slice(0, 10) : ordinal === null ? "unknown" : `inv ${ordinal}`,
+    reference: sessionId !== null ? reference : ordinal === null ? "unknown" : `inv ${ordinal}`,
     attemptId,
     invocationOrdinal: ordinal,
     sessionId,
@@ -698,19 +698,19 @@ export function readTerminalSnapshot(
   const references = new Map<string, TerminalSession[]>();
   for (const session of rows.flatMap(jobSessions)) {
     if (session.sessionId === null) continue;
-    const group = references.get(session.reference) ?? [];
+    const prefix = session.reference.slice(0, 10);
+    const group = references.get(prefix) ?? [];
     group.push(session);
-    references.set(session.reference, group);
+    references.set(prefix, group);
   }
   for (const group of references.values()) {
-    if (group.length < 2) continue;
-    let width = 11;
+    let width = 10;
     while (
       width < 64 &&
-      new Set(group.map((session) => session.key.slice(0, width))).size < group.length
+      new Set(group.map((session) => session.reference.slice(0, width))).size < group.length
     )
       width++;
-    for (const session of group) session.reference = session.key.slice(0, width);
+    for (const session of group) session.reference = session.reference.slice(0, width);
   }
   const latestCompletion =
     latestRow === null

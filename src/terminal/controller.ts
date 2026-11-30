@@ -589,9 +589,10 @@ export class TerminalPresentation {
     if (action === "next") {
       const index = this.sessions.findIndex((session) => session.key === this.selectedKey);
       this.selectedKey = this.sessions[(index + 1) % this.sessions.length]?.key;
-      if (this.peek?.open) this.peek.select(this.selectedKey);
     } else if (action === "peek") {
-      this.peek?.select(this.peek.open ? undefined : this.selectedKey);
+      this.peek?.select(
+        this.peek.open ? undefined : this.sessions.find((session) => session.key === this.selectedKey),
+      );
     } else {
       this.peek?.toggleFollow();
     }
@@ -680,6 +681,7 @@ export class TerminalPresentation {
           this.selectedKey = this.sessions[0]?.key;
         }
         const selected = this.sessions.find((session) => session.key === this.selectedKey);
+        if (this.peek?.open) this.peek.select(selected);
         if (selected && !this.helpVisible) this.peek?.refresh(selected, this.now());
         const { columns, rows } = this.renderer?.dimensions ?? { columns: 80, rows: 24 };
         const lines = this.helpVisible
