@@ -643,7 +643,7 @@ test("help view puts the long read-only detail command on demand and no-color re
   }
 });
 
-test("the monitor keeps the selected attempt and open peek when its identity is verified", async (t) => {
+test("the monitor keeps its selected session and peek across identity, layout and child window changes", async (t) => {
   const dataDir = mkdtempSync(join(tmpdir(), "gremlyn-terminal-select-"));
   const store = new Store({ dataDir, file: ":memory:" });
   const stream = new FakeStream();
@@ -764,10 +764,13 @@ test("the monitor keeps the selected attempt and open peek when its identity is 
   now += 1_000;
   const verifiedAt = now;
   const startedWaitingAt = Date.now();
-  await waitFor(() => {
-    now = verifiedAt + Date.now() - startedWaitingAt;
-    return stream.output.join("").includes("Run 1 narration");
-  }, { label: "verified narration in the open peek" });
+  await waitFor(
+    () => {
+      now = verifiedAt + Date.now() - startedWaitingAt;
+      return stream.output.join("").includes("Run 1 narration");
+    },
+    { label: "verified narration in the open peek" },
+  );
   assert.match(stream.output.join(""), new RegExp(`> Parent ${target.reference}`));
   assert.doesNotMatch(stream.output.join(""), /Run 2 narration/);
 
@@ -786,6 +789,58 @@ test("the monitor keeps the selected attempt and open peek when its identity is 
   stream.columns = 100;
   stream.rows = 24;
   stream.emit("resize");
+  const observeChild = (index: number, finished = false) =>
+    assert.ok(
+      recordDelegationObservation(store.db, {
+        attemptId: target.attemptId,
+        invocationOrdinal: target.invocationOrdinal!,
+        sessionId: `ses_worker_${index}`,
+        rootSessionId: target.sessionId!,
+        parentSessionId: target.sessionId!,
+        depth: 1,
+        sourceKind: "session-poll",
+        observedAt: new Date(now).toISOString(),
+        active: !finished,
+        ...(finished ? { outcome: "succeeded" } : {}),
+      }).ok,
+    );
+  for (let index = 1; index <= 6; index++) observeChild(index);
+  const beforeChildren = stream.output.length;
+  now += 250;
+  presentation.controlMonitor("follow");
+  for (let index = 1; index <= 5; index++) {
+    now += 250;
+    presentation.controlMonitor("next");
+  }
+  const selectedChild = { ...target, sessionId: "ses_worker_5", role: "child" } as const;
+  const jobWithWindow = () =>
+    readTerminalSnapshot(store.db, {
+      now,
+      pollIntervalSec: 60,
+      readiness: "ready",
+      secrets: [],
+      selectedSession: selectedChild,
+    }).rows.find((row) => row.pr === 1);
+  const window = jobWithWindow();
+  const fifthChild = window?.children?.find((child) => child.sessionId === selectedChild.sessionId);
+  assert.ok(fifthChild);
+  assert.equal(window.children?.length, 4);
+  assert.equal(window.childOverflow, 2);
+  assert.match(
+    stream.output.slice(beforeChildren).join(""),
+    new RegExp(`> Child ${fifthChild.reference}`),
+  );
+
+  const beforeReorder = stream.output.length;
+  now += 250;
+  observeChild(5, true);
+  presentation.controlMonitor("follow");
+  assert.equal(jobWithWindow()?.children?.at(-1)?.key, fifthChild.key);
+  assert.match(
+    stream.output.slice(beforeReorder).join(""),
+    new RegExp(`> Child ${fifthChild.reference} \\| succeeded`),
+  );
+
   now += 250;
   jobs.setStatus(jobsCreated[0]!, "cancelled", target.attemptId);
   const beforeExit = stream.output.length;

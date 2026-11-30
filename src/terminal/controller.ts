@@ -495,7 +495,7 @@ export class TerminalPresentation {
   private secrets: readonly string[];
   private readonly activity = new Map<number, TerminalActivity>();
   private sessions: TerminalSession[] = [];
-  private selectedKey: string | undefined;
+  private selected: TerminalSession | undefined;
   private peek: TerminalPeek | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private stopped = false;
@@ -587,12 +587,10 @@ export class TerminalPresentation {
     if (!this.soundControlAvailable || this.helpVisible || this.stopped || this.mode !== "terminal")
       return;
     if (action === "next") {
-      const index = this.sessions.findIndex((session) => session.key === this.selectedKey);
-      this.selectedKey = this.sessions[(index + 1) % this.sessions.length]?.key;
+      const index = this.sessions.findIndex((session) => session.key === this.selected?.key);
+      this.selected = this.sessions[index + 1] ?? this.sessions[0];
     } else if (action === "peek") {
-      this.peek?.select(
-        this.peek.open ? undefined : this.sessions.find((session) => session.key === this.selectedKey),
-      );
+      this.peek?.select(this.peek.open ? undefined : this.selected);
     } else {
       this.peek?.toggleFollow();
     }
@@ -670,19 +668,20 @@ export class TerminalPresentation {
           secrets: this.secrets,
           rowLimit: DEFAULT_TERMINAL_ROW_LIMIT,
           activity: this.activity,
+          ...(this.selected === undefined ? {} : { selectedSession: this.selected }),
           ...(configuredRepositoryIds === undefined ? {} : { configuredRepositoryIds }),
         });
         this.sessions =
           this.soundControlAvailable && this.peek !== undefined
             ? snapshot.rows.flatMap(jobSessions)
             : [];
-        if (!this.sessions.some((session) => session.key === this.selectedKey)) {
+        const selected = this.sessions.find((session) => session.key === this.selected?.key);
+        if (selected === undefined) {
           this.peek?.select();
-          this.selectedKey = this.sessions[0]?.key;
         }
-        const selected = this.sessions.find((session) => session.key === this.selectedKey);
-        if (this.peek?.open) this.peek.select(selected);
-        if (selected && !this.helpVisible) this.peek?.refresh(selected, this.now());
+        this.selected = selected ?? this.sessions[0];
+        if (this.peek?.open) this.peek.select(this.selected);
+        if (this.selected && !this.helpVisible) this.peek?.refresh(this.selected, this.now());
         const { columns, rows } = this.renderer?.dimensions ?? { columns: 80, rows: 24 };
         const lines = this.helpVisible
           ? helpLines(columns, rows - 2)
@@ -693,10 +692,10 @@ export class TerminalPresentation {
               columns,
               this.soundControlAvailable,
               this.inputSetupComplete,
-              selected === undefined
+              this.selected === undefined
                 ? undefined
                 : {
-                    selected,
+                    selected: this.selected,
                     ...(this.peek === undefined ? {} : { peek: this.peek }),
                   },
             );
@@ -720,6 +719,7 @@ export class TerminalPresentation {
     this.activity.clear();
     this.peek?.select();
     this.sessions = [];
+    this.selected = undefined;
     try {
       this.renderer?.dispose();
     } finally {
@@ -772,6 +772,7 @@ export class TerminalPresentation {
     this.activity.clear();
     this.peek?.select();
     this.sessions = [];
+    this.selected = undefined;
     try {
       this.renderer?.dispose();
     } catch {

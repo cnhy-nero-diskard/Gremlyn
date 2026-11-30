@@ -2110,23 +2110,37 @@ export function readDelegationSession(
   };
 }
 
-/** Display window for descendants whose edges were verified by live observation. */
+/** Bounded display window that keeps the selected child and its Tab successor visible. */
 export function readDelegationChildren(
   db: Database.Database,
   root: DelegationObservationNode,
   limit: number,
+  selectedSessionId: string | null = null,
 ): { nodes: DelegationObservationNode[]; omitted: number } {
   const rows = db
     .prepare(
-      `SELECT ${NODE_COLUMNS}, COUNT(*) OVER () AS total
-     FROM delegation_observation_nodes
-     WHERE attempt_id = ? AND invocation_ordinal = ? AND root_session_id = ?
-       AND session_id != root_session_id AND parent_session_id IS NOT NULL AND depth > 0
-       AND source_kind IN ('session-poll', 'event-stream')
-     ORDER BY current_outcome IS NOT NULL, id
-     LIMIT ?`,
+      `WITH children AS (
+         SELECT ${NODE_COLUMNS}, COUNT(*) OVER () AS total,
+                ROW_NUMBER() OVER (ORDER BY current_outcome IS NOT NULL, id) AS position
+         FROM delegation_observation_nodes
+         WHERE attempt_id = @attempt AND invocation_ordinal = @invocation AND root_session_id = @root
+           AND session_id != root_session_id AND parent_session_id IS NOT NULL AND depth > 0
+           AND source_kind IN ('session-poll', 'event-stream')
+       )
+       SELECT * FROM children
+       WHERE position > COALESCE((
+         SELECT MAX(0, MIN(position + (@limit > 1), total) - @limit)
+         FROM children WHERE session_id = @selected
+       ), 0)
+       ORDER BY position LIMIT @limit`,
     )
-    .all(root.attemptId, root.invocationOrdinal, root.sessionId, limit) as (NodeRow & {
+    .all({
+      attempt: root.attemptId,
+      invocation: root.invocationOrdinal,
+      root: root.sessionId,
+      limit,
+      selected: selectedSessionId,
+    }) as (NodeRow & {
     total: number;
   })[];
   return { nodes: rows.map(mapNodeRow), omitted: (rows[0]?.total ?? 0) - rows.length };

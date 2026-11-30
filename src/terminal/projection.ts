@@ -140,6 +140,7 @@ export interface TerminalSnapshotOptions {
   /** Runtime configuration ids; omit only when projecting the entire durable registry. */
   configuredRepositoryIds?: readonly number[];
   activity?: ReadonlyMap<number, TerminalActivity>;
+  selectedSession?: Pick<TerminalSession, "role" | "attemptId" | "invocationOrdinal" | "sessionId">;
 }
 
 export interface TerminalActivity {
@@ -409,7 +410,7 @@ function projectPrimarySession(
   row: JobLaneRow,
   redact: Redactor,
   now: number,
-  activity: ReadonlyMap<number, TerminalActivity> | undefined,
+  options: TerminalSnapshotOptions,
 ): void {
   job.delegation = "unavailable";
   const attemptId = row.current_attempt_id;
@@ -451,7 +452,7 @@ function projectPrimarySession(
   const active =
     job.stage === "running" && invocation?.status === "launched" && invocation.settled_at === null;
   const context = { job, attemptId, invocation, now, redact, active, coverage };
-  job.primary = projectSession(context, root, "parent", activity?.get(attemptId));
+  job.primary = projectSession(context, root, "parent", options.activity?.get(attemptId));
   if (job.primary.telemetry === "fresh" && coverage !== null && active) {
     job.delegation =
       coverage.transportState !== "ok" ||
@@ -464,7 +465,19 @@ function projectPrimarySession(
   }
   if (root !== null) {
     try {
-      const { nodes, omitted } = readDelegationChildren(db, root, TERMINAL_CHILD_LIMIT);
+      const selected = options.selectedSession;
+      const selectedChildId =
+        selected?.role === "child" &&
+        selected.attemptId === attemptId &&
+        selected.invocationOrdinal === ordinal
+          ? selected.sessionId
+          : null;
+      const { nodes, omitted } = readDelegationChildren(
+        db,
+        root,
+        TERMINAL_CHILD_LIMIT,
+        selectedChildId,
+      );
       job.children = nodes.map((node) => projectSession(context, node, "child"));
       job.childOverflow = omitted;
     } catch {
@@ -692,7 +705,7 @@ export function readTerminalSnapshot(
   const rows = tagged.map((entry, index) => {
     const job = toTerminalRow(redact, entry.row, labels[index] ?? "", entry.lane, nowMs);
     if (entry.lane === "active")
-      projectPrimarySession(db, job, entry.row, redact, nowMs, options.activity);
+      projectPrimarySession(db, job, entry.row, redact, nowMs, options);
     return job;
   });
   const references = new Map<string, TerminalSession[]>();
