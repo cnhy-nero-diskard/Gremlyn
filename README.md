@@ -485,6 +485,24 @@ back to `owner/name` only when two displayed repositories share a name; internal
 job ids and stage-identical outcome repeats are omitted. Repository labels use
 an ASCII fallback, and colors never replace textual states.
 
+Active work includes the attempt number and its recorded stage. A stage
+counter appears when the attempt's saved milestones follow the normal
+sequence. Session rows separately show observed activity, telemetry age,
+elapsed time, and runtime-reported identity when available. A quiet session
+can keep working after its last observed update. Stale and unavailable
+telemetry leave its current activity unknown.
+
+Press **Tab** to select the next session, **Enter** to open or close its
+output peek, and **Space** to pause or resume follow. Press **?** or **h** for
+help. The peek shows recent tool labels and activity notices and marks
+truncation and gaps. Narration appears as a generic activity notice. The peek
+header shows the latest displayed event number. It holds that number while
+paused until new output evicts the paused position, when the peek reports
+the gap and shows the remaining tail. OpenCode child peeks currently show
+recorded lifecycle events with **Output unavailable**, because the runtime
+supplies child status only. The dashboard stays visible when stdin cannot
+provide interactive shortcuts.
+
 Keep the existing config-path launch, adding options after npm's `--` separator:
 
 ```powershell
@@ -523,6 +541,27 @@ existing `gremlyn.db` read-only: no migration, creation, daemon ownership claim
 or GitHub authentication. Missing/busy stores report a safe error. Stop a
 follow session with Ctrl+C. Machine consumers can run the entrypoint directly
 (`node --import tsx src/log/tail.ts ...`) to avoid npm's script headers on stdout.
+
+#### Windows monitor smoke check
+
+1. In both CMD and PowerShell, run
+   `npm start -- .\gremlyn.yaml --presentation auto` from a TTY with a working
+   config. During two concurrent authorized jobs, verify that repository, PR
+   and attempt identify each job. With an OpenCode delegation, verify that
+   child sessions appear under their parent and that the child peek labels
+   output unavailable while showing observed status.
+2. Use **Tab**, **Enter**, and **Space** while output arrives. Narrow and
+   shorten the window, then widen it. Check that the selected session remains
+   selected, text stays within the available columns, and additional work is
+   summarized. Open **?** for help, use **m** to check the sound state, and use
+   **Ctrl+C** to stop and confirm normal shell input is restored.
+3. Repeat the interactive launch with `--no-color`. Confirm that the controls
+   and text labels still work and that the dashboard uses no color styling.
+4. In each shell, launch with `--presentation auto 2> monitor.stderr.log`.
+   Stop with **Ctrl+C** and inspect the captured stderr for JSON records and
+   absence of escape characters. In a separate interactive shell, set
+   `CI=true` with `set CI=true` in CMD or `$env:CI = 'true'` in PowerShell.
+   Auto mode should also emit JSON records without dashboard controls.
 
 ### Optional outcome sound
 

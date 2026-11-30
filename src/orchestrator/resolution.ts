@@ -74,6 +74,7 @@ import {
   ActivityRecorder,
   writeActivity,
   type ActivityAttribution,
+  type ActivityBlock,
 } from "../agent/activity.js";
 import { buildAgentEnvironment } from "../agent/environment.js";
 import {
@@ -317,6 +318,7 @@ export interface ResolutionOrchestratorOptions {
   concurrency: number;
   commitAuthor: { name: string; email: string };
   operatorActions?: Pick<OperatorActionStore, "record">;
+  observeActivity?: (attemptId: number, block: ActivityBlock) => void;
   /** Provider/executor pairing reference; defaults to the bundled catalog. */
   providerCatalog?: ProviderCatalogSnapshot;
   /**
@@ -2617,12 +2619,30 @@ export class ResolutionOrchestrator {
       // Follow the agent while it works. Nothing here may fail the attempt:
       // the recorder swallows unparsable lines, and a failed snapshot write is
       // logged rather than thrown — losing visibility is not losing the run.
+      const prompt = buildResolutionPrompt(
+        context,
+        this.options.orchestratorLogin,
+        inheritedFailure,
+      );
       const recorder = new ActivityRecorder(ACTIVITY_LINE_MAPPERS[executor.id]);
-      let lastFlush = 0;
+      let lastFlush = -Infinity;
+      let flushTimer: ReturnType<typeof setTimeout> | undefined;
+      let activityFinished = false;
+      const cancelFlush = (): void => {
+        clearTimeout(flushTimer);
+        flushTimer = undefined;
+      };
       const flush = (): void => {
+        cancelFlush();
         if (!recorder.hasChanges) return;
+        lastFlush = performance.now();
         try {
-          writeActivity(this.options.dataDir, attemptId, recorder.snapshot(), this.redact);
+          const activity = recorder.snapshot();
+          writeActivity(this.options.dataDir, attemptId, activity, this.redact);
+          const block = activity.blocks.at(-1);
+          if (block?.sessionId !== undefined && block.role === "parent") {
+            this.options.observeActivity?.(attemptId, block);
+          }
         } catch (error) {
           this.options.logger.warn("activity snapshot failed", {
             jobId,
@@ -2631,20 +2651,24 @@ export class ResolutionOrchestrator {
           });
         }
       };
+      const selectionForRun = openCode === undefined ? undefined : this.selectionForRun(openCode);
       // The attempt-wide abort mirrors the queue's cancellation, and is also
       // tripped if an early ownership-persistence write fails mid-stream: the
       // parent process stops while the evidence already written survives.
       const runAbort = new AbortController();
-      if (signal.aborted) runAbort.abort();
-      else signal.addEventListener("abort", () => runAbort.abort(), { once: true });
-      const selectionForRun = openCode === undefined ? undefined : this.selectionForRun(openCode);
+      const abortRun = (): void => {
+        cancelFlush();
+        runAbort.abort();
+      };
+      if (signal.aborted) abortRun();
+      else signal.addEventListener("abort", abortRun, { once: true });
       const runOnce = (invocation?: OpenCodeInvocationState): Promise<AgentResult> =>
         executor.run({
           cwd: workspace.path,
           model: input.model,
           provider: repository.provider,
           effort: repository.effort,
-          prompt: buildResolutionPrompt(context, this.options.orchestratorLogin, inheritedFailure),
+          prompt,
           env: agentEnv!,
           ...(configuredTimeoutSec === undefined ? {} : { timeoutSec: configuredTimeoutSec }),
           retries: this.options.retries,
@@ -2657,13 +2681,14 @@ export class ResolutionOrchestrator {
           ...(openCode === undefined ? {} : { openCodeSelection: selectionForRun! }),
           ...(openCode === undefined ? {} : { openCodeWorker: openCode.worker }),
           onLine: (line) => {
+            if (activityFinished) return;
             if (openCode !== undefined && invocation !== undefined) {
               // Capture the root BEFORE recording the line, so an already
               // verified root can attribute the block. Verification itself is
               // asynchronous; the getter is the ONLY attribution source — never
               // the raw journal id.
               this.captureOpenCodeParentFromLine({ context: openCode, invocation, line });
-              if (invocation.persistenceFailure !== undefined) runAbort.abort();
+              if (invocation.persistenceFailure !== undefined) abortRun();
             }
             const verifiedRoot = invocation?.observer?.verifiedRootSessionId;
             const attribution: ActivityAttribution | undefined =
@@ -2679,64 +2704,68 @@ export class ResolutionOrchestrator {
                     };
             if (attribution === undefined) recorder.push(line);
             else recorder.push(line, attribution);
-            // The stream arrives token by token; rewriting the snapshot on every
-            // line would mean hundreds of writes a second for no visible gain.
-            const now = Date.now();
-            if (now - lastFlush < ACTIVITY_FLUSH_MS) return;
-            lastFlush = now;
-            flush();
+            if (!recorder.hasChanges || flushTimer !== undefined || runAbort.signal.aborted) return;
+            // Publish the tail on schedule even if the stream goes quiet.
+            const remaining = lastFlush + ACTIVITY_FLUSH_MS - performance.now();
+            if (remaining <= 0) flush();
+            else flushTimer = setTimeout(flush, Math.ceil(remaining)).unref();
           },
         });
       runStartedAt = Date.now();
       let agentResult: AgentResult;
-      if (openCode !== undefined) {
-        agentResult = await this.runTrackedOpenCodeInvocations({
-          context: openCode,
-          stage,
-          jobId,
-          attemptId,
-          configuredTimeoutSec,
-          runStartedAt,
-          signal: runAbort.signal,
-          runOnce,
-          beforeInvocation: async () => {
-            if (openCode!.nativeId !== undefined) {
-              await this.preflightNativeAttempt({
-                context: openCode!,
-                agentId: openCode!.nativeId,
-                signal,
-                stage,
-              });
-            }
-          },
-        });
-      } else {
-        // Cline bounds retries itself (--retries counts consecutive mistakes
-        // within one session); an executor that cannot do that is bounded here
-        // instead, by re-running the whole invocation up to the same allowance.
-        agentResult = await runOnce();
-        let invocation = 1;
-        const maxInvocations = executor.honorsRetries ? 1 : Math.max(1, this.options.retries);
-        while (
-          invocation < maxInvocations &&
-          !signal.aborted &&
-          !agentResult.timedOut &&
-          agentResult.exitCode !== 0 &&
-          !isTerminalAgentResult(agentResult)
-        ) {
-          invocation += 1;
-          this.options.logger.warn("agent invocation failed, retrying", {
+      try {
+        if (openCode !== undefined) {
+          agentResult = await this.runTrackedOpenCodeInvocations({
+            context: openCode,
+            stage,
             jobId,
             attemptId,
-            invocation,
-            maxInvocations,
-            exitCode: agentResult.exitCode,
+            configuredTimeoutSec,
+            runStartedAt,
+            signal: runAbort.signal,
+            runOnce,
+            beforeInvocation: async () => {
+              if (openCode!.nativeId !== undefined) {
+                await this.preflightNativeAttempt({
+                  context: openCode!,
+                  agentId: openCode!.nativeId,
+                  signal,
+                  stage,
+                });
+              }
+            },
           });
+        } else {
+          // Cline bounds retries itself (--retries counts consecutive mistakes
+          // within one session); an executor that cannot do that is bounded here
+          // instead, by re-running the whole invocation up to the same allowance.
           agentResult = await runOnce();
+          let invocation = 1;
+          const maxInvocations = executor.honorsRetries ? 1 : Math.max(1, this.options.retries);
+          while (
+            invocation < maxInvocations &&
+            !signal.aborted &&
+            !agentResult.timedOut &&
+            agentResult.exitCode !== 0 &&
+            !isTerminalAgentResult(agentResult)
+          ) {
+            invocation += 1;
+            this.options.logger.warn("agent invocation failed, retrying", {
+              jobId,
+              attemptId,
+              invocation,
+              maxInvocations,
+              exitCode: agentResult.exitCode,
+            });
+            agentResult = await runOnce();
+          }
         }
+      } finally {
+        activityFinished = true;
+        signal.removeEventListener("abort", abortRun);
+        recorder.finish();
+        flush();
       }
-      recorder.finish();
-      flush();
       // Reasoning effort is validated per agent at startup, but the CLI enforces
       // it per *model* and accepts an unsupported tier silently. The model's own
       // metadata on the result stream is the only signal, so surface a mismatch

@@ -1,15 +1,26 @@
 import type Database from "better-sqlite3";
+import { createHash } from "node:crypto";
 import { createRedactor, type Redactor } from "../log/redact.js";
+import { redactCredentials } from "../agent/activity.js";
+import { parseDelegationIdentity } from "../agent/delegation-observation.js";
+import {
+  isDelegationNodeStale,
+  projectDelegationState,
+  readDelegationChildren,
+  readDelegationSession,
+  type DelegationInvocationCoverage,
+  type DelegationObservationNode,
+  type DelegationProjectedState,
+} from "../store/delegation-observations.js";
+import type { OpenCodeInvocationRow } from "../store/jobs.js";
 
 /**
  * Safe read-only terminal projections (design D3, task 3.1).
  *
  * The terminal surface must be useful without a browser while never becoming a
  * second write path or a way to smuggle untrusted text onto the operator's
- * console. This module narrows SQLite to a whitelist of operational columns —
- * repository counts/owner/name/enabled and job status/PR plus the latest
- * attempt's `started_at`/`outcome` and the job's `created_at`/`finished_at` —
- * and never selects instruction text, prompts, review context or profile JSON.
+ * console. This module narrows SQLite to operational columns and verified
+ * observational evidence without selecting prompts, review context or profiles.
  *
  * Every dynamic string is redacted against the configured secrets and then
  * sanitized (control/ANSI/OSC stripped, ASCII fallback) before it leaves this
@@ -43,6 +54,31 @@ export interface TerminalJobRow {
   outcome: string | null;
   /** Which lane the row was drawn from. */
   lane: TerminalLane;
+  attempt?: number;
+  stageStep?: number;
+  primary?: TerminalSession;
+  children?: TerminalSession[];
+  childOverflow?: number;
+  delegation?: "available" | "limited" | "unavailable";
+}
+
+export interface TerminalSession {
+  key: string;
+  reference: string;
+  jobId: number;
+  attemptId: number;
+  invocationOrdinal: number | null;
+  sessionId: string | null;
+  role: "parent" | "child";
+  agent: string | null;
+  model: string | null;
+  state: DelegationProjectedState | "queued";
+  elapsedSec: number | null;
+  activityAgeSec: number | null;
+  activityLabel: string | null;
+  observationAgeSec: number | null;
+  telemetry: "fresh" | "stale" | "unavailable";
+  cancellationRequested: boolean;
 }
 
 /** A complete, bounded, observational terminal snapshot. */
@@ -104,17 +140,32 @@ export interface TerminalSnapshotOptions {
   rowLimit?: number;
   /** Runtime configuration ids; omit only when projecting the entire durable registry. */
   configuredRepositoryIds?: readonly number[];
+  activity?: ReadonlyMap<number, TerminalActivity>;
+  selectedSession?: Pick<
+    TerminalSession,
+    "role" | "jobId" | "attemptId" | "invocationOrdinal" | "sessionId"
+  >;
+}
+
+export interface TerminalActivity {
+  sessionId: string;
+  invocationOrdinal: number;
+  at: string;
+  label: string;
 }
 
 /** Default bound applied to a single projected label. */
 export const DEFAULT_TERMINAL_TEXT_LENGTH = 200;
 /** Default bound on the current active/queued rows a snapshot carries. */
 export const DEFAULT_TERMINAL_ROW_LIMIT = 8;
+const TERMINAL_CHILD_LIMIT = 4;
 /** Hard ceiling for a caller-supplied row limit. */
 export const MAX_TERMINAL_ROW_LIMIT = 500;
 
 /** Active lifecycle stages, ordered only as a set for counting and lane selection. */
-const ACTIVE_STATUS_SQL = "('preparing', 'running', 'validating', 'publishing', 'reporting')";
+const WORKFLOW_STAGES = ["preparing", "running", "validating", "publishing", "reporting"];
+const ACTIVE_STATUS_SQL = `('${WORKFLOW_STAGES.join("', '")}')`;
+const ACTIVE_LANE_SQL = `jobs.status IN ${ACTIVE_STATUS_SQL}`;
 /** Terminal lifecycle stages. */
 const TERMINAL_STATUS_SQL = "('succeeded', 'failed', 'cancelled', 'interrupted')";
 
@@ -125,8 +176,10 @@ const TERMINAL_STATUS_SQL = "('succeeded', 'failed', 'cancelled', 'interrupted')
  * patterns.
  */
 /* eslint-disable no-control-regex */
-const OSC_SEQUENCE = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
-const CSI_SEQUENCE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+const OSC_SEQUENCE = /(?:\u001b\]|\u009d)[^\u0007\u001b\u009c]*(?:\u0007|\u001b\\|\u009c|$)/g;
+const STRING_SEQUENCE =
+  /(?:\u001b[PX^_]|[\u0090\u0098\u009e\u009f])[^\u001b\u009c]*(?:\u001b\\|\u009c|$)/g;
+const CSI_SEQUENCE = /(?:\u001b\[|\u009b)[0-?]*[ -/]*(?:[@-~]|$)/g;
 const SINGLE_ESCAPE = /\u001b[@-Z\\-_]/g;
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/g;
 const NON_ASCII = /[^\u0020-\u007e]/g;
@@ -151,6 +204,7 @@ export function sanitizeTerminalText(
       : DEFAULT_TERMINAL_TEXT_LENGTH;
   let out = String(text);
   out = out.replace(OSC_SEQUENCE, "");
+  out = out.replace(STRING_SEQUENCE, "");
   out = out.replace(CSI_SEQUENCE, "");
   out = out.replace(SINGLE_ESCAPE, "");
   out = out.replace(CONTROL_CHARACTERS, " ");
@@ -260,41 +314,292 @@ interface JobLaneRow {
   attempt_started_at: string | null;
   attempt_outcome: string | null;
   queued_at: string | null;
+  current_attempt?: number;
+  current_attempt_id?: number | null;
 }
 
 /**
- * The shared lane projection. `whereClause` and `orderDirection` are built only
- * from module constants, never from caller input, so the statement stays a
- * fixed whitelist. Each lane is individually `LIMIT`-bounded so a large backlog
- * can never materialize unbounded rows.
+ * The shared lane projection. `whereClause` and `orderDirection` come from
+ * module constants, and cursor values are bound. Each read is `LIMIT`-bounded.
  */
 function readLane(
   db: Database.Database,
   whereClause: string,
   orderDirection: "ASC" | "DESC",
   limit: number,
+  cursor?: number,
 ): JobLaneRow[] {
   return db
     .prepare(
       `WITH lane AS (
-         SELECT id, repo_id, pr_number, status, created_at, finished_at FROM jobs
+         SELECT id, repo_id, pr_number, status, created_at, finished_at, current_attempt FROM jobs
          WHERE ${whereClause}
          ORDER BY jobs.id ${orderDirection} LIMIT ?
        )
        SELECT lane.id, lane.pr_number, lane.status AS stage,
-              lane.created_at, lane.finished_at,
+              lane.created_at, lane.finished_at, lane.current_attempt,
+              CASE WHEN lane.status != 'queued' AND lane.current_attempt > 0 THEN attempt.id END AS current_attempt_id,
               repositories.owner, repositories.name,
               attempt.started_at AS attempt_started_at,
               attempt.outcome AS attempt_outcome,
               (SELECT at FROM status_events WHERE job_id = lane.id AND status = 'queued' ORDER BY id DESC LIMIT 1) AS queued_at
        FROM lane
        JOIN repositories ON repositories.id = lane.repo_id
-       LEFT JOIN attempts AS attempt ON attempt.id = (
-         SELECT id FROM attempts WHERE job_id = lane.id ORDER BY attempt_number DESC, id DESC LIMIT 1
-       )
+       LEFT JOIN attempts AS attempt ON attempt.id = CASE
+         WHEN lane.status != 'queued' AND lane.current_attempt > 0 THEN (
+           SELECT id FROM attempts WHERE job_id = lane.id AND attempt_number = lane.current_attempt
+         )
+         ELSE (
+           SELECT id FROM attempts WHERE job_id = lane.id ORDER BY attempt_number DESC, id DESC LIMIT 1
+         )
+       END
        ORDER BY lane.id ${orderDirection}`,
     )
-    .all(limit) as JobLaneRow[];
+    .all(...(cursor === undefined ? [] : [cursor]), limit) as JobLaneRow[];
+}
+
+function readActiveLane(
+  db: Database.Database,
+  limit: number,
+  selection?: Pick<TerminalSession, "jobId" | "attemptId">,
+): JobLaneRow[] {
+  if (selection !== undefined) {
+    const { jobId, attemptId } = selection;
+    const newer = readLane(db, `${ACTIVE_LANE_SQL} AND jobs.id >= ?`, "ASC", limit, jobId);
+    if (newer[0]?.id === jobId && newer[0].current_attempt_id === attemptId) {
+      // Seek from the selected job and reserve space for its next older neighbor.
+      const olderLimit = Math.min(limit - 1, Math.max(1, limit - newer.length));
+      const older = readLane(db, `${ACTIVE_LANE_SQL} AND jobs.id < ?`, "DESC", olderLimit, jobId);
+      if (older.length > 0 && older.every((row) => row.current_attempt_id == null)) {
+        const [nextSelectable] = readLane(
+          db,
+          `${ACTIVE_LANE_SQL} AND jobs.id < ? AND jobs.current_attempt > 0 AND EXISTS (
+            SELECT 1 FROM attempts WHERE job_id = jobs.id AND attempt_number = jobs.current_attempt
+          )`,
+          "DESC",
+          1,
+          jobId,
+        );
+        if (nextSelectable !== undefined) older[older.length - 1] = nextSelectable;
+      }
+      return [...newer.slice(0, limit - older.length).reverse(), ...older];
+    }
+  }
+  return readLane(db, ACTIVE_LANE_SQL, "DESC", limit);
+}
+
+type InvocationEvidence = Pick<
+  OpenCodeInvocationRow,
+  | "invocation_ordinal"
+  | "status"
+  | "parent_session_id"
+  | "actual_primary_agent"
+  | "actual_model"
+  | "launched_at"
+  | "settled_at"
+>;
+
+function initialInvocationIdentity(invocation: InvocationEvidence | undefined) {
+  const [base, variant, extra] = invocation?.actual_model?.split("#") ?? [];
+  const slash = base?.indexOf("/") ?? -1;
+  const model =
+    base !== undefined && slash > 0 && extra === undefined
+      ? { providerID: base.slice(0, slash), id: base.slice(slash + 1), variant }
+      : undefined;
+  return parseDelegationIdentity({ agent: invocation?.actual_primary_agent, model });
+}
+
+function ageSeconds(timestamp: string | null | undefined, nowMs: number): number | null {
+  const at = parseTimestamp(timestamp);
+  return at === null || !Number.isFinite(nowMs) || at > nowMs
+    ? null
+    : Math.floor((nowMs - at) / 1000);
+}
+
+function recordedStageStep(
+  db: Database.Database,
+  job: TerminalJobRow,
+  attemptId: number,
+): number | undefined {
+  const events = db
+    .prepare(
+      "SELECT status, attempt_id FROM status_events WHERE job_id = ? ORDER BY id DESC LIMIT ?",
+    )
+    .all(job.id, WORKFLOW_STAGES.length + 1) as { status: string; attempt_id: number | null }[];
+  const stages = events
+    .filter((event) => event.attempt_id === attemptId)
+    .map((event) => event.status)
+    .reverse();
+  const step = stages.length;
+  return step > 0 &&
+    stages[step - 1] === job.stage &&
+    stages.every((stage, index) => stage === WORKFLOW_STAGES[index])
+    ? step
+    : undefined;
+}
+
+function projectPrimarySession(
+  db: Database.Database,
+  job: TerminalJobRow,
+  row: JobLaneRow,
+  redact: Redactor,
+  now: number,
+  options: TerminalSnapshotOptions,
+): void {
+  job.delegation = "unavailable";
+  const attemptId = row.current_attempt_id;
+  if (attemptId == null || !row.current_attempt) return;
+  job.attempt = row.current_attempt;
+  const invocation = db
+    .prepare(
+      `SELECT invocation_ordinal, status, parent_session_id, actual_primary_agent,
+              actual_model, launched_at, settled_at
+       FROM opencode_invocations WHERE attempt_id = ?
+       ORDER BY invocation_ordinal DESC LIMIT 1`,
+    )
+    .get(attemptId) as InvocationEvidence | undefined;
+  const ordinal = invocation?.invocation_ordinal ?? null;
+  const step =
+    ordinal === null || ordinal === 1 ? recordedStageStep(db, job, attemptId) : undefined;
+  if (step !== undefined) job.stageStep = step;
+  let root: DelegationObservationNode | null = null;
+  let coverage: DelegationInvocationCoverage | null = null;
+  if (ordinal !== null && invocation?.parent_session_id) {
+    try {
+      const observed = readDelegationSession(db, attemptId, ordinal, invocation.parent_session_id);
+      const { node } = observed;
+      if (
+        node !== null &&
+        node.rootSessionId === node.sessionId &&
+        node.parentSessionId === null &&
+        node.depth === 0 &&
+        (node.sourceKind === "session-poll" || node.sourceKind === "event-stream")
+      ) {
+        root = node;
+        coverage = observed.coverage;
+      }
+    } catch {
+      // A telemetry lookup failure leaves the recorded job stage visible.
+    }
+  }
+
+  const active =
+    job.stage === "running" && invocation?.status === "launched" && invocation.settled_at === null;
+  const context = { job, attemptId, invocation, now, redact, active, coverage };
+  job.primary = projectSession(context, root, "parent", options.activity?.get(attemptId));
+  if (job.primary.telemetry === "fresh" && coverage !== null && active) {
+    job.delegation =
+      coverage.transportState !== "ok" ||
+      coverage.gapCount > 0 ||
+      coverage.truncated ||
+      coverage.nodeLimitReached ||
+      coverage.historyPartial
+        ? "limited"
+        : "available";
+  }
+  if (root !== null) {
+    try {
+      const selected = options.selectedSession;
+      const selectedChildId =
+        selected?.role === "child" &&
+        selected.attemptId === attemptId &&
+        selected.invocationOrdinal === ordinal
+          ? selected.sessionId
+          : null;
+      const { nodes, omitted } = readDelegationChildren(
+        db,
+        root,
+        TERMINAL_CHILD_LIMIT,
+        selectedChildId,
+      );
+      job.children = nodes.map((node) => projectSession(context, node, "child"));
+      job.childOverflow = omitted;
+    } catch {
+      job.delegation = "unavailable";
+    }
+  }
+}
+
+function projectSession(
+  context: {
+    job: TerminalJobRow;
+    attemptId: number;
+    invocation: InvocationEvidence | undefined;
+    now: number;
+    redact: Redactor;
+    active: boolean;
+    coverage: DelegationInvocationCoverage | null;
+  },
+  node: DelegationObservationNode | null,
+  role: TerminalSession["role"],
+  latest?: TerminalActivity,
+): TerminalSession {
+  const { job, attemptId, invocation, now, redact, active, coverage } = context;
+  const primary = role === "parent" ? invocation : undefined;
+  const initial = initialInvocationIdentity(primary);
+  const ordinal = invocation?.invocation_ordinal ?? null;
+  // The first-assistant identity read verifies the journaled root against its workspace.
+  const sessionId =
+    node?.sessionId ??
+    (initial.agentId !== undefined || initial.model !== undefined
+      ? (primary?.parent_session_id ?? null)
+      : null);
+  const sessionHash = (id: string | null): string =>
+    createHash("sha256").update(JSON.stringify([job.id, attemptId, ordinal, id])).digest("hex");
+  const reference = sessionHash(sessionId);
+  const key = role === "parent" && sessionId !== null ? sessionHash(null) : reference;
+  const observationAgeSec = ageSeconds(node?.lastObservedAt, now);
+  const stale = node !== null && observationAgeSec !== null && isDelegationNodeStale(node, { now });
+  const connected = coverage?.transportState === "ok" || coverage?.transportState === "degraded";
+  const telemetry =
+    node?.presence !== "observed" || !connected || observationAgeSec === null
+      ? "unavailable"
+      : stale
+        ? "stale"
+        : "fresh";
+  const observedState = node === null ? "unknown" : projectDelegationState(node, { now });
+  const terminal =
+    observedState === "succeeded" || observedState === "failed" || observedState === "interrupted";
+  const state =
+    terminal || (active && telemetry === "fresh")
+      ? observedState
+      : job.stage === "running" && primary?.status === "journaled"
+        ? "queued"
+        : "unknown";
+  const ended = terminal ? (node?.sourceUpdatedAt ?? primary?.settled_at) : primary?.settled_at;
+  const started = node?.sourceCreatedAt ?? primary?.launched_at;
+  const elapsedSec =
+    ended != null
+      ? ageSeconds(started, parseTimestamp(ended) ?? NaN)
+      : active && !terminal
+        ? ageSeconds(started, now)
+        : null;
+  const label = (value: string | null | undefined): string | null =>
+    value == null ? null : sanitizeTerminalText(redactCredentials(redact(value))) || null;
+  const streamAt =
+    sessionId !== null && latest?.sessionId === sessionId && latest.invocationOrdinal === ordinal
+      ? ageSeconds(latest.at, now)
+      : null;
+  const sourceAge = ageSeconds(node?.sourceUpdatedAt, now);
+  return {
+    key,
+    reference: sessionId !== null ? reference : ordinal === null ? "unknown" : `inv ${ordinal}`,
+    jobId: job.id,
+    attemptId,
+    invocationOrdinal: ordinal,
+    sessionId,
+    role,
+    agent: label(node?.agent ?? initial.agentId),
+    model: label(node?.model ?? initial.model),
+    state,
+    elapsedSec,
+    activityAgeSec: streamAt === null ? sourceAge : Math.min(streamAt, sourceAge ?? streamAt),
+    activityLabel:
+      streamAt !== null && streamAt <= (sourceAge ?? streamAt) ? label(latest?.label) : null,
+    observationAgeSec,
+    telemetry,
+    cancellationRequested: node?.cancellationRequested ?? false,
+  };
 }
 
 /**
@@ -419,8 +724,13 @@ export function readTerminalSnapshot(
     )
     .get() as { active: number; queued: number; recent: number };
 
-  const activeRows = readLane(db, `jobs.status IN ${ACTIVE_STATUS_SQL}`, "DESC", rowLimit);
-  const queuedRows = readLane(db, `jobs.status = 'queued'`, "ASC", rowLimit);
+  const activeCount = Number(jobCounts.active);
+  const activeRows = readActiveLane(
+    db,
+    rowLimit,
+    activeCount > rowLimit ? options.selectedSession : undefined,
+  );
+  const queuedRows = readLane(db, `jobs.status = 'queued'`, "ASC", rowLimit - activeRows.length);
   const latestRow = readLatestCompletion(db);
 
   const tagged = [
@@ -432,15 +742,34 @@ export function readTerminalSnapshot(
     ...(latestRow === null ? [] : [latestRow]),
   ];
   const labels = repositoryLabels(redact, displayed);
-  const rows: TerminalJobRow[] = tagged.map((entry, index) =>
-    toTerminalRow(redact, entry.row, labels[index] ?? "", entry.lane, nowMs),
-  );
+  const rows = tagged.map((entry, index) => {
+    const job = toTerminalRow(redact, entry.row, labels[index] ?? "", entry.lane, nowMs);
+    if (entry.lane === "active")
+      projectPrimarySession(db, job, entry.row, redact, nowMs, options);
+    return job;
+  });
+  const references = new Map<string, TerminalSession[]>();
+  for (const session of rows.flatMap(jobSessions)) {
+    if (session.sessionId === null) continue;
+    const prefix = session.reference.slice(0, 10);
+    const group = references.get(prefix) ?? [];
+    group.push(session);
+    references.set(prefix, group);
+  }
+  for (const group of references.values()) {
+    let width = 10;
+    while (
+      width < 64 &&
+      new Set(group.map((session) => session.reference.slice(0, width))).size < group.length
+    )
+      width++;
+    for (const session of group) session.reference = session.reference.slice(0, width);
+  }
   const latestCompletion =
     latestRow === null
       ? null
       : toTerminalRow(redact, latestRow, labels[labels.length - 1] ?? "", "recent", nowMs);
 
-  const activeCount = Number(jobCounts.active);
   const queuedCount = Number(jobCounts.queued);
   const recentCount = Number(jobCounts.recent);
   const currentCount = activeCount + queuedCount;
@@ -462,4 +791,9 @@ export function readTerminalSnapshot(
     latestCompletion,
     overflow,
   };
+}
+
+/** In display and selection order within a job. */
+export function jobSessions(job: TerminalJobRow): TerminalSession[] {
+  return job.primary === undefined ? [] : [job.primary, ...(job.children ?? [])];
 }

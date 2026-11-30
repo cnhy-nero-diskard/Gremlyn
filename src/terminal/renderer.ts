@@ -95,7 +95,8 @@ export class AnchoredRenderer {
       const style = color ? colorForLine(index, safe) : undefined;
       return style === undefined ? safe : `${style}${safe}\x1b[0m`;
     });
-    if (!this.force && JSON.stringify(next) === JSON.stringify(this.lines)) return;
+    const force = this.force;
+    if (!force && JSON.stringify(next) === JSON.stringify(this.lines)) return;
     this.force = false;
     let output = "";
     if (this.lines.length === 0) {
@@ -106,7 +107,7 @@ export class AnchoredRenderer {
       // Extend from the anchor before updating existing lines.
       if (next.length > oldLength) output += "\n".repeat(next.length - oldLength);
       for (let i = 0; i < size; i++) {
-        if (!this.force && this.lines[i] === next[i]) continue;
+        if (!force && this.lines[i] === next[i]) continue;
         const distance = size - i;
         output += `\x1b[${distance}A\r\x1b[2K${next[i] ?? ""}\r\x1b[${distance}B`;
       }

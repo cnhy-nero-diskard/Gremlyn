@@ -1,12 +1,23 @@
 /* eslint-disable no-control-regex -- Tests explicitly assert terminal-control containment. */
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { writeActivity } from "../src/agent/activity.js";
 import { AnchoredRenderer } from "../src/terminal/renderer.js";
 import { TerminalPresentation, snapshotLines } from "../src/terminal/controller.js";
 import { DEFAULT_TERMINAL_OPTIONS } from "../src/terminal/options.js";
-import type { TerminalSnapshot } from "../src/terminal/projection.js";
+import {
+  DEFAULT_TERMINAL_ROW_LIMIT,
+  readTerminalSnapshot,
+  type TerminalSnapshot,
+} from "../src/terminal/projection.js";
 import { Store } from "../src/store/db.js";
+import { JobStore } from "../src/store/jobs.js";
+import { recordDelegationObservation } from "../src/store/delegation-observations.js";
+import { waitFor } from "./helpers/delegation-integration.js";
 
 class FakeStream extends EventEmitter {
   isTTY = true;
@@ -264,6 +275,36 @@ test("JSON pathway keeps legacy flattened fields and has no controls; unsafe ter
         nextAction: "retry",
       });
     presentation.dispose();
+  }
+});
+
+test("redirected output and CI preserve JSON without starting the session monitor", () => {
+  for (const [isTTY, env] of [
+    [false, { TERM: "xterm" }],
+    [true, { TERM: "xterm", CI: "true" }],
+  ] as const) {
+    const stream = new FakeStream();
+    stream.isTTY = isTTY;
+    const presentation = new TerminalPresentation(DEFAULT_TERMINAL_OPTIONS, stream, env);
+    const store = new Store({ dataDir: "unused", file: ":memory:" });
+    try {
+      presentation.attach(store.db, 60, undefined, undefined, "unused");
+      presentation.setReadiness("ready");
+      presentation.setSoundControlAvailable(true);
+      presentation.controlMonitor("peek");
+      presentation.toggleHelp();
+      presentation.sink({ at: "fixture", level: "info", event: "daemon ready", fields: {} });
+      assert.equal(presentation.interactive, false);
+      assert.deepEqual(
+        stream.output.map((line) => JSON.parse(line)),
+        [{ at: "fixture", level: "info", event: "daemon ready" }],
+      );
+      assert.doesNotMatch(stream.output.join(""), /\x1b/);
+      assert.equal(stream.listenerCount("resize"), 0);
+    } finally {
+      presentation.dispose();
+      store.close();
+    }
   }
 });
 
@@ -592,6 +633,10 @@ test("help view puts the long read-only detail command on demand and no-color re
     assert.match(help, /Read-only display/);
     assert.match(help, /\? \/ h Return to dashboard/);
     assert.match(help, /q Graceful shutdown/);
+    assert.match(help, /Tab Select session \| Enter Open or close peek/);
+    assert.match(help, /Space Pause or resume follow/);
+    assert.match(help, /Stale or unavailable telemetry/);
+    assert.match(help, /Child peeks show observed status/);
     assert.doesNotMatch(help, /\x1b\[(?:1|31|32|33)m/);
     now = 500;
     presentation.toggleHelp();
@@ -599,6 +644,331 @@ test("help view puts the long read-only detail command on demand and no-color re
   } finally {
     presentation.dispose();
     store.close();
+  }
+});
+
+test("the monitor keeps its selected session and peek across identity, layout and child window changes", async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "gremlyn-terminal-select-"));
+  const store = new Store({ dataDir, file: ":memory:" });
+  const stream = new FakeStream();
+  const jobs = new JobStore(store.db);
+  let now = Date.now();
+  const observedAt = new Date(now).toISOString();
+  const presentation = new TerminalPresentation(
+    { ...DEFAULT_TERMINAL_OPTIONS, presentation: "terminal", noColor: true },
+    stream,
+    { TERM: "xterm" },
+    [],
+    () => now,
+  );
+  t.after(() => {
+    presentation.dispose();
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  const repoId = Number(
+    store.db
+      .prepare(
+        `INSERT INTO repositories (owner, name, source_path, workspace_root, agent, model, provider, effort)
+     VALUES ('acme', 'widgets', 'source', 'workspaces', 'opencode', 'default', 'default', 'high')`,
+      )
+      .run().lastInsertRowid,
+  );
+  const jobsCreated: number[] = [];
+  const observeRoot = (attemptId: number, ordinal: number, sessionId: string) =>
+    assert.ok(
+      recordDelegationObservation(store.db, {
+        attemptId,
+        invocationOrdinal: ordinal,
+        sessionId,
+        rootSessionId: sessionId,
+        depth: 0,
+        sourceKind: "session-poll",
+        observedAt,
+        active: true,
+      }).ok,
+    );
+  for (const number of [1, 2]) {
+    const job = jobs.createJob({
+      repoId,
+      prNumber: number,
+      commentId: number,
+      command: "RESOLVE",
+      authorLogin: "fixture",
+      observedAt,
+    });
+    jobsCreated.push(job.jobId);
+    const { attemptId } = jobs.createAttempt({
+      jobId: job.jobId,
+      agent: "opencode",
+      model: "default",
+      provider: "default",
+      effort: "high",
+    });
+    jobs.setStatus(job.jobId, "preparing", attemptId);
+    jobs.setStatus(job.jobId, "running", attemptId);
+    const { invocationId, ordinal } = jobs.journalOpenCodeInvocation({
+      attemptId,
+      requestedSource: "default",
+    });
+    const sessionId = `ses_run${number}`;
+    jobs.recordOpenCodeInvocationLaunch({ invocationId, parentSessionId: sessionId });
+    if (number === 2) observeRoot(attemptId, ordinal, sessionId);
+    writeActivity(dataDir, attemptId, {
+      updatedAt: observedAt,
+      toolCalls: 0,
+      iterations: 0,
+      usage: null,
+      blocks: [
+        {
+          seq: 1,
+          at: observedAt,
+          text: number === 1 ? "read" : "write",
+          kind: "tool",
+          done: true,
+          sessionId,
+          rootSessionId: sessionId,
+          invocation: ordinal,
+          role: "parent",
+        },
+      ],
+    });
+  }
+  const readTarget = () =>
+    readTerminalSnapshot(store.db, {
+      now,
+      pollIntervalSec: 60,
+      readiness: "ready",
+      secrets: [],
+    }).rows.find((row) => row.pr === 1)?.primary;
+  const unverified = readTarget();
+  assert.ok(unverified);
+  assert.equal(unverified.sessionId, null);
+
+  presentation.attach(store.db, 60, undefined, [repoId], dataDir);
+  presentation.setSoundControlAvailable(false);
+  now += 250;
+  presentation.controlMonitor("peek");
+  assert.doesNotMatch(stream.output.join(""), /Tab next|Following|Tool read|Tool write/);
+
+  presentation.setSoundControlAvailable(true);
+  now += 250;
+  presentation.controlMonitor("next");
+  now += 250;
+  presentation.controlMonitor("peek");
+  assert.match(stream.output.join(""), /> Parent inv 1/);
+  assert.match(stream.output.join(""), /Following \| Output unavailable/);
+  assert.doesNotMatch(stream.output.join(""), /Tool read|Tool write/);
+
+  observeRoot(unverified.attemptId, unverified.invocationOrdinal!, "ses_run1");
+  const target = readTarget();
+  assert.ok(target);
+  assert.equal(target.key, unverified.key);
+  now += 1_000;
+  const verifiedAt = now;
+  const startedWaitingAt = Date.now();
+  await waitFor(
+    () => {
+      now = verifiedAt + Date.now() - startedWaitingAt;
+      return stream.output.join("").includes("Tool read");
+    },
+    { label: "verified tool activity in the open peek" },
+  );
+  assert.match(stream.output.join(""), new RegExp(`> Parent ${target.reference}`));
+  assert.doesNotMatch(stream.output.join(""), /Tool write/);
+
+  const beforeResize = stream.output.length;
+  stream.columns = 26;
+  stream.rows = 9;
+  stream.emit("resize");
+  now += 250;
+  presentation.controlMonitor("follow");
+  const narrow = updatedRows(stream.output.slice(beforeResize).join(""));
+  assert.ok(narrow.some((line) => line.includes(target.reference)));
+  assert.ok(narrow.filter(Boolean).length <= 7);
+  assert.ok(narrow.every((line) => line.length <= 25));
+  assert.ok(narrow.some((line) => /running (?:\[2\/5\] )?#1/.test(line)));
+
+  stream.columns = 100;
+  stream.rows = 24;
+  stream.emit("resize");
+  const observeChild = (index: number, finished = false) =>
+    assert.ok(
+      recordDelegationObservation(store.db, {
+        attemptId: target.attemptId,
+        invocationOrdinal: target.invocationOrdinal!,
+        sessionId: `ses_worker_${index}`,
+        rootSessionId: target.sessionId!,
+        parentSessionId: target.sessionId!,
+        depth: 1,
+        sourceKind: "session-poll",
+        observedAt: new Date(now).toISOString(),
+        active: !finished,
+        ...(finished ? { outcome: "succeeded" } : {}),
+      }).ok,
+    );
+  for (let index = 1; index <= 6; index++) observeChild(index);
+  const beforeChildren = stream.output.length;
+  now += 250;
+  presentation.controlMonitor("follow");
+  for (let index = 1; index <= 5; index++) {
+    now += 250;
+    presentation.controlMonitor("next");
+  }
+  const selectedChild = { ...target, sessionId: "ses_worker_5", role: "child" } as const;
+  const jobWithWindow = () =>
+    readTerminalSnapshot(store.db, {
+      now,
+      pollIntervalSec: 60,
+      readiness: "ready",
+      secrets: [],
+      selectedSession: selectedChild,
+    }).rows.find((row) => row.pr === 1);
+  const window = jobWithWindow();
+  const fifthChild = window?.children?.find((child) => child.sessionId === selectedChild.sessionId);
+  assert.ok(fifthChild);
+  assert.equal(window.children?.length, 4);
+  assert.equal(window.childOverflow, 2);
+  assert.match(
+    stream.output.slice(beforeChildren).join(""),
+    new RegExp(`> Child ${fifthChild.reference}`),
+  );
+
+  const beforeReorder = stream.output.length;
+  now += 250;
+  observeChild(5, true);
+  presentation.controlMonitor("follow");
+  assert.equal(jobWithWindow()?.children?.at(-1)?.key, fifthChild.key);
+  assert.match(
+    stream.output.slice(beforeReorder).join(""),
+    new RegExp(`> Child ${fifthChild.reference} \\| succeeded`),
+  );
+
+  now += 250;
+  jobs.setStatus(jobsCreated[0]!, "cancelled", target.attemptId);
+  const beforeExit = stream.output.length;
+  presentation.setSoundControlAvailable(false);
+  presentation.setSoundControlAvailable(true);
+  assert.doesNotMatch(stream.output.slice(beforeExit).join(""), /Following|Paused|Tool read/);
+});
+
+test("Tab reaches active jobs beyond the display window and keeps an open peek when a newer job starts", async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "gremlyn-terminal-job-window-"));
+  const store = new Store({ dataDir, file: ":memory:" });
+  const stream = new FakeStream();
+  stream.rows = 32;
+  const jobs = new JobStore(store.db);
+  let now = Date.now();
+  const presentation = new TerminalPresentation(
+    { ...DEFAULT_TERMINAL_OPTIONS, presentation: "terminal", noColor: true },
+    stream,
+    { TERM: "xterm" },
+    [],
+    () => now,
+  );
+  t.after(() => {
+    presentation.dispose();
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  const repoId = Number(
+    store.db
+      .prepare(
+        `INSERT INTO repositories (owner, name, source_path, workspace_root, agent, model, provider, effort)
+         VALUES ('acme', 'widgets', 'source', 'workspaces', 'opencode', 'default', 'default', 'high')`,
+      )
+      .run().lastInsertRowid,
+  );
+  const startJob = (prNumber: number) => {
+    const { jobId } = jobs.createJob({
+      repoId,
+      prNumber,
+      commentId: prNumber,
+      command: "RESOLVE",
+      authorLogin: "fixture",
+      observedAt: new Date(now).toISOString(),
+    });
+    const { attemptId } = jobs.createAttempt({
+      jobId,
+      agent: "opencode",
+      model: "default",
+      provider: "default",
+      effort: "high",
+    });
+    jobs.setStatus(jobId, "preparing", attemptId);
+    jobs.setStatus(jobId, "running", attemptId);
+    const { invocationId } = jobs.journalOpenCodeInvocation({ attemptId, requestedSource: "default" });
+    jobs.recordOpenCodeInvocationLaunch({
+      invocationId,
+      parentSessionId: `ses_job_${prNumber}`,
+      actualModel: "fixture/model",
+    });
+  };
+  const limit = DEFAULT_TERMINAL_ROW_LIMIT;
+  const snapshot = (rowLimit = limit) =>
+    readTerminalSnapshot(store.db, {
+      now,
+      pollIntervalSec: 60,
+      readiness: "ready",
+      secrets: [],
+      rowLimit,
+    });
+  const tab = () => {
+    const before = stream.output.length;
+    now += 250;
+    presentation.controlMonitor("next");
+    return stream.output.slice(before).join("");
+  };
+
+  for (let pr = 1; pr <= limit; pr++) startJob(pr);
+  const oldest = snapshot().rows.at(-1)?.primary;
+  assert.ok(oldest?.sessionId && oldest.invocationOrdinal);
+  const at = new Date(now).toISOString();
+  writeActivity(dataDir, oldest.attemptId, {
+    updatedAt: at,
+    toolCalls: 1,
+    iterations: 0,
+    usage: null,
+    blocks: [
+      {
+        seq: 1,
+        at,
+        kind: "tool",
+        text: "read",
+        done: true,
+        role: "parent",
+        sessionId: oldest.sessionId,
+        rootSessionId: oldest.sessionId,
+        invocation: oldest.invocationOrdinal,
+      },
+    ],
+  });
+  presentation.attach(store.db, 60, undefined, [repoId], dataDir);
+  presentation.setSoundControlAvailable(true);
+  for (let index = 1; index < limit; index++) tab();
+  now += 250;
+  presentation.controlMonitor("peek");
+  const offset = now - Date.now();
+  await waitFor(
+    () => {
+      now = Date.now() + offset;
+      return stream.output.join("").includes("Tool read");
+    },
+    { label: "oldest job's open peek" },
+  );
+
+  startJob(limit + 1);
+  assert.equal(snapshot().rows.length, limit);
+  assert.equal(snapshot().overflow, 1);
+  assert.ok(snapshot().rows.every((row) => row.pr !== 1));
+  const beforeRefresh = stream.output.length;
+  now += 250;
+  presentation.controlMonitor("follow");
+  assert.match(stream.output.slice(beforeRefresh).join(""), /Paused/);
+
+  for (const job of snapshot(limit + 1).rows) {
+    assert.ok(job.primary);
+    assert.match(tab(), new RegExp(`> Parent ${job.primary.reference}`), `Tab selects PR #${job.pr}`);
   }
 });
 

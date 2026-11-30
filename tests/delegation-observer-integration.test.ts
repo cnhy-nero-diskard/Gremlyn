@@ -27,6 +27,7 @@ import {
   ResolutionOrchestrator,
 } from "../src/orchestrator/resolution.js";
 import { DelegationObserver } from "../src/agent/delegation-observer.js";
+import { activityToolLabel, writeActivity } from "../src/agent/activity.js";
 import type {
   DelegationCoverageRecord,
   DelegationInvocationEnd,
@@ -39,10 +40,21 @@ import { FixtureGitHubClient } from "../src/github/fixture.js";
 import { createDefaultCommandRegistry } from "../src/ingest/commands.js";
 import { Logger } from "../src/log/logger.js";
 import { Store } from "../src/store/db.js";
+import { reportDelegationGap } from "../src/store/delegation-observations.js";
 import { syncRepositories } from "../src/runtime/repositories.js";
+import {
+  PREVIEW_EVENT_LIMIT,
+  PREVIEW_INTERVAL_MS,
+  readTerminalChildLifecycle,
+  readTerminalPreview,
+  TerminalPeek,
+} from "../src/terminal/preview.js";
+import { readTerminalSnapshot } from "../src/terminal/projection.js";
 import type { AgentExecutor, AgentResult, AgentRunOptions, NormalizedEvent } from "../src/types.js";
 import { workspacePathFor } from "../src/workspace/worktree.js";
 import { createTempRepo, remoteSha } from "./helpers/gitrepo.js";
+import { waitFor } from "./helpers/delegation-integration.js";
+import { setImmediate } from "node:timers/promises";
 
 /* ------------------------------------------------------------------ *
  * Scripted executor: one run per invocation, distinct session ids
@@ -72,7 +84,7 @@ class SequencedOpenCodeExecutor implements AgentExecutor {
   constructor(
     private readonly steps: readonly RunStep[],
     private readonly events: string[],
-    private readonly onRunStart?: (sessionId: string | undefined) => void,
+    private readonly onRunStart?: (onLine: AgentRunOptions["onLine"]) => void,
     private readonly onRunEnd?: (sessionId: string | undefined) => void,
     private readonly runCompletionGate?: Promise<void>,
   ) {}
@@ -87,7 +99,7 @@ class SequencedOpenCodeExecutor implements AgentExecutor {
     const step = this.steps[Math.min(this.index, this.steps.length - 1)]!;
     this.index += 1;
     this.events.push(`run:start:${String(this.index)}`);
-    this.onRunStart?.(step.sessionId);
+    this.onRunStart?.(opts.onLine);
     if (step.sessionId !== undefined) {
       opts.onLine?.(JSON.stringify({ type: "session", sessionID: step.sessionId }));
     }
@@ -148,12 +160,13 @@ class RootOnlySessionServer implements ManagedSessionHttp {
   }
 
   finish(id: string, outcome: "succeeded" | "failed" | "interrupted" = "succeeded"): void {
-    this.sessions.set(id, { outcome });
+    this.sessions.set(id, { ...this.sessions.get(id), outcome });
     this.active.delete(id);
   }
 
-  addChild(id: string, parentId: string): void {
-    this.sessions.set(id, { parentId, outcome: "succeeded" });
+  addChild(id: string, parentId: string, running = false): void {
+    this.sessions.set(id, running ? { parentId } : { parentId, outcome: "succeeded" });
+    if (running) this.active.add(id);
   }
 
   blockNextRecordRead(id: string): { started: Promise<void>; release: () => void } {
@@ -267,6 +280,9 @@ async function setup(options: {
   retries: number;
   observe: "events" | "throwing" | "store";
   slowChildObservation?: boolean;
+  liveChildren?: boolean;
+  holdRun?: boolean;
+  observeActivity?: (label: string) => void;
 }) {
   const gitRepo = await createTempRepo();
   const initialSha = await remoteSha(gitRepo.remotePath, gitRepo.headBranch);
@@ -303,14 +319,17 @@ async function setup(options: {
   // a provably quiescent root.
   server.addRunning("ses_root_1");
   server.addRunning("ses_root_2");
-  if (options.slowChildObservation) {
-    server.addChild("ses_child_1", "ses_root_1");
-    server.addChild("ses_child_2", "ses_root_1");
+  if (options.slowChildObservation || options.liveChildren) {
+    server.addChild("ses_child_1", "ses_root_1", options.liveChildren);
+    server.addChild("ses_child_2", "ses_root_1", options.liveChildren);
   }
   const blockedChildRead = options.slowChildObservation
     ? server.blockNextRecordRead("ses_child_1")
     : undefined;
-  const runCompletionGate = options.slowChildObservation ? createDeferred() : undefined;
+  const runCompletionGate =
+    options.slowChildObservation || options.liveChildren || options.holdRun
+      ? createDeferred()
+      : undefined;
 
   const github = new FixtureGitHubClient({
     login: "gremlyn-bot",
@@ -353,12 +372,19 @@ async function setup(options: {
     ],
   });
 
+  let onAgentLine: AgentRunOptions["onLine"];
   const executor = new SequencedOpenCodeExecutor(
     options.steps,
     events,
-    () => {},
+    (onLine) => {
+      onAgentLine = onLine;
+    },
     (sessionId) => {
       if (sessionId !== undefined) server.finish(sessionId);
+      if (options.liveChildren) {
+        server.finish("ses_child_1");
+        server.finish("ses_child_2");
+      }
     },
     runCompletionGate?.promise,
   );
@@ -394,6 +420,7 @@ async function setup(options: {
     commitAuthor: { name: "Gremlyn", email: "gremlyn@localhost" },
     managedOpenCode: { sessionHttp: () => server },
     delegationObservation: observation,
+    observeActivity: (_attemptId, block) => options.observeActivity?.(activityToolLabel(block.text)),
   });
   orchestrator.registerRepository(repository);
 
@@ -420,6 +447,10 @@ async function setup(options: {
     orchestrator,
     blockedChildRead,
     observationEnded: observationEnded.promise,
+    emitAgentLine: (line: string) => {
+      assert.ok(onAgentLine);
+      onAgentLine(line);
+    },
     releaseRun: () => runCompletionGate?.resolve(),
   };
 }
@@ -584,6 +615,149 @@ test("the durable-store adapter persists observation rows without touching safet
     .get() as { n: number };
   assert.equal(childRows.n, 0);
   data.store.close();
+});
+
+test("a quiet agent's last event reaches the terminal before the executor exits", async () => {
+  const observed: string[] = [];
+  const data = await setup({
+    steps: [{ sessionId: "ses_root_1", exitCode: 0, edit: { "resolved.txt": "ok\n" } }],
+    retries: 1,
+    observe: "store",
+    holdRun: true,
+    observeActivity: (label) => observed.push(label),
+  });
+  try {
+    const currentSession = () =>
+      readTerminalSnapshot(data.store.db, {
+        pollIntervalSec: 60,
+        readiness: "ready",
+        secrets: [],
+      }).rows.find((job) => job.id === data.queued.jobId)?.primary;
+    await waitFor(() => currentSession()?.telemetry === "fresh", { label: "verified root" });
+    const session = currentSession();
+    assert.ok(session?.sessionId);
+    for (const tool of ["bash", "read"]) {
+      data.emitAgentLine(
+        JSON.stringify({ type: "tool_use", sessionID: session.sessionId, part: { tool } }),
+      );
+    }
+    assert.deepEqual(observed, ["Tool bash"], "the burst shares the same flush interval");
+    await waitFor(() => observed.length === 2, { label: "trailing activity flush" });
+    assert.deepEqual(observed, ["Tool bash", "Tool read"]);
+    const preview = await readTerminalPreview(data.dataDir, session);
+    if (typeof preview === "string") assert.fail(preview);
+    assert.deepEqual(preview.events.map(({ line }) => line), observed);
+    assert.ok(!data.events.includes("run:end:1"), "the executor is still quiet and running");
+  } finally {
+    data.releaseRun();
+    await data.queued.completed;
+    data.store.close();
+  }
+});
+
+test("the terminal shows independently observed child lifecycle and known history loss", async () => {
+  const data = await setup({
+    steps: [{ sessionId: "ses_root_1", exitCode: 0, edit: { "resolved.txt": "ok\n" } }],
+    retries: 1,
+    observe: "store",
+    liveChildren: true,
+  });
+  try {
+    const current = () =>
+      readTerminalSnapshot(data.store.db, {
+        pollIntervalSec: 60,
+        readiness: "ready",
+        secrets: [],
+      }).rows.find((job) => job.id === data.queued.jobId);
+    await waitFor(
+      () => current()?.children?.filter((session) => session.state === "running").length === 2,
+      "two independently observed live child sessions",
+    );
+    const job = current();
+    const primary = job?.primary;
+    const child = job?.children?.[0];
+    assert.ok(primary && child);
+    assert.equal(child.invocationOrdinal, primary.invocationOrdinal);
+    const at = new Date().toISOString();
+    writeActivity(data.dataDir, primary.attemptId, {
+      iterations: 1,
+      toolCalls: 0,
+      usage: null,
+      updatedAt: at,
+      blocks: [
+        {
+          seq: 1,
+          at,
+          kind: "text",
+          text: "Parent stream only",
+          done: true,
+          role: "parent",
+          sessionId: primary.sessionId!,
+          rootSessionId: primary.sessionId!,
+          invocation: primary.invocationOrdinal!,
+        },
+      ],
+    });
+    const peek = new TerminalPeek(async (session) =>
+      readTerminalChildLifecycle(data.store.db, session),
+    );
+    const previewAt = Date.now();
+    peek.select(child);
+    peek.refresh(child, previewAt);
+    await setImmediate();
+    const preview = peek.lines(child, 6).join("\n");
+    assert.match(preview, /Output unavailable/);
+    assert.match(preview, /Observed running/);
+    assert.doesNotMatch(preview, /Agent update|Parent stream only|ses_child/);
+
+    data.store.db
+      .prepare(
+        `UPDATE delegation_invocation_coverage SET history_partial = 1
+         WHERE attempt_id = ? AND invocation_ordinal = ?`,
+      )
+      .run(child.attemptId, child.invocationOrdinal);
+    const fresh = current()?.children?.find((session) => session.key === child.key);
+    assert.ok(fresh);
+    assert.equal(fresh.telemetry, "fresh");
+    const partial = readTerminalChildLifecycle(data.store.db, fresh);
+    if (typeof partial === "string") assert.fail(partial);
+    assert.ok(partial.events.length > 0 && partial.events.length < PREVIEW_EVENT_LIMIT);
+    peek.refresh(fresh, previewAt + PREVIEW_INTERVAL_MS);
+    await setImmediate();
+    const history = peek.lines(fresh, 6).join("\n");
+    assert.match(history, /History truncated/);
+    assert.match(history, /Observed running/);
+    assert.doesNotMatch(history, /Coverage gap/);
+
+    data.store.db
+      .prepare(
+        `DELETE FROM delegation_observation_transitions
+         WHERE attempt_id = ? AND invocation_ordinal = ? AND session_id = ?`,
+      )
+      .run(child.attemptId, child.invocationOrdinal, child.sessionId);
+    peek.refresh(fresh, previewAt + PREVIEW_INTERVAL_MS * 2);
+    await setImmediate();
+    const evicted = peek.lines(fresh, 6).join("\n");
+    assert.match(evicted, /History truncated/);
+    assert.doesNotMatch(evicted, /Observed running|Coverage gap/);
+
+    assert.ok(
+      reportDelegationGap(data.store.db, {
+        attemptId: child.attemptId,
+        invocationOrdinal: child.invocationOrdinal,
+        signature: "fixture-gap",
+        detail: "Fixture observation gap",
+        at: new Date().toISOString(),
+      }).ok,
+    );
+    const gapped = readTerminalChildLifecycle(data.store.db, fresh);
+    if (typeof gapped === "string") assert.fail(gapped);
+    assert.equal(gapped.gap, true);
+  } finally {
+    data.releaseRun();
+    await data.queued.completed;
+    data.store.close();
+  }
 });
 
 test("the store adapter writes missing evidence without resurrecting a live state", async () => {

@@ -33,12 +33,15 @@ export interface SoundInputOptions {
   onChange: (enabled: boolean, muted: boolean) => void;
   onStop: () => void;
   onHelp?: () => void;
+  onMonitor?: (action: TerminalMonitorAction) => void;
   /** Reports only after raw mode, resume and listener setup all succeed. */
   onAvailability?: (available: boolean) => void;
   interactive: boolean;
   /** When supplied, the adapter emits readable sound-state feedback. */
   output?: SoundInputOutput;
 }
+
+export type TerminalMonitorAction = "next" | "peek" | "follow";
 
 /** The Ctrl+C control character delivered on a raw-mode stream. */
 const CTRL_C = "\u0003";
@@ -99,6 +102,7 @@ export function installSoundInput(options: SoundInputOptions): () => void {
   let enabled = options.enabled;
   let muted = options.muted;
   let disposed = false;
+  let afterReturn = false;
 
   // Restore the recorded raw/flowing state. Each step is independent so a
   // partially applied setup, or a throwing listener removal, can never strand
@@ -134,6 +138,8 @@ export function installSoundInput(options: SoundInputOptions): () => void {
   const onData = (chunk: Buffer | string): void => {
     const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
     for (const char of text) {
+      const pairedNewline = afterReturn && char === "\n";
+      afterReturn = char === "\r";
       if (char === CTRL_C) {
         // Preserve the existing repeated-request behavior: every Ctrl+C in the
         // stream reaches the stop handler, even one after a mid-buffer stop.
@@ -147,6 +153,22 @@ export function installSoundInput(options: SoundInputOptions): () => void {
       // A Ctrl+C (or a state consumer) may have disposed the handler while this
       // chunk was being processed; nothing after a stop may change sound state.
       if (disposed) continue;
+      const action =
+        char === "\t"
+          ? "next"
+          : char === "\r" || (char === "\n" && !pairedNewline)
+            ? "peek"
+            : char === " "
+              ? "follow"
+              : undefined;
+      if (action !== undefined) {
+        try {
+          options.onMonitor?.(action);
+        } catch {
+          // Monitor controls are observational.
+        }
+        continue;
+      }
       if (char === "q" || char === "Q") {
         try {
           options.onStop();

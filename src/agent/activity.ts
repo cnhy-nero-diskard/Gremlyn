@@ -67,6 +67,8 @@ export interface ActivityBlock {
 
 export interface AgentActivity {
   blocks: ActivityBlock[];
+  /** Latest parent stream that dropped lines whose ownership could not be determined. */
+  streamGapInvocation?: number;
   toolCalls: number;
   iterations: number;
   /** Latest token usage the stream reported, when it reported any. */
@@ -83,7 +85,7 @@ const CLINE_CONTENT_KINDS: Record<string, ActivityKind> = {
 /** Cap a single block so one runaway output cannot fill the console or disk. */
 const MAX_BLOCK_CHARS = 20_000;
 /** Cap total retained blocks; the newest are what an operator is watching. */
-const MAX_BLOCKS = 200;
+export const ACTIVITY_BLOCK_LIMIT = 200;
 
 function clamp(text: string): string {
   return text.length <= MAX_BLOCK_CHARS
@@ -175,6 +177,29 @@ export function redactCredentials(value: string): string {
   let out = value;
   for (const pattern of CREDENTIAL_SHAPES) out = out.replace(pattern, "[redacted]");
   return out;
+}
+
+/** Fixed names a terminal preview may show without copying tool payloads. */
+const PREVIEW_TOOLS = new Set([
+  "bash",
+  "read",
+  "write",
+  "edit",
+  "patch",
+  "apply_patch",
+  "glob",
+  "grep",
+  "list",
+  "webfetch",
+  "websearch",
+  "task",
+  "todowrite",
+  "test",
+]);
+
+export function activityToolLabel(text: string): string {
+  const name = text.split(/\s/, 1)[0] ?? "";
+  return PREVIEW_TOOLS.has(name) ? `Tool ${name}` : "Tool action";
 }
 
 /**
@@ -550,6 +575,8 @@ export function opencodeLineMapper(line: string, ctx: ActivityMapperContext): vo
   switch (event.type) {
     case "text": {
       const part = event.part as Record<string, unknown> | undefined;
+      const role = part?.role ?? event.role;
+      if (role !== undefined && role !== "assistant") return;
       if (typeof part?.text === "string") ctx.pushClosedBlock("text", at, part.text);
       return;
     }
@@ -650,6 +677,7 @@ export class ActivityRecorder implements ActivityMapperContext {
   private readonly blocks: ActivityBlock[] = [];
   private open = new Map<ActivityKind, ActivityBlock>();
   private seq = 0;
+  private streamGapInvocation: number | undefined;
   private toolCalls = 0;
   private iterations = 0;
   private usage: Record<string, unknown> | null = null;
@@ -713,7 +741,17 @@ export class ActivityRecorder implements ActivityMapperContext {
     const expected = this.attributed.sessionId;
     if (expected === undefined) return true;
     const ownership = this.sessionReader?.(line);
-    return ownership?.kind === "valid" && ownership.sessionId === expected;
+    if (ownership?.kind === "valid") return ownership.sessionId === expected;
+    const invocation = this.attributed.invocation;
+    if (
+      this.attributed.role === "parent" &&
+      invocation !== undefined &&
+      invocation !== this.streamGapInvocation
+    ) {
+      this.streamGapInvocation = invocation;
+      this.dirty = true;
+    }
+    return false;
   }
 
   /** The verified attribution fields to stamp onto a new block, if any. */
@@ -788,7 +826,8 @@ export class ActivityRecorder implements ActivityMapperContext {
   }
 
   private trimBlocks(): void {
-    if (this.blocks.length > MAX_BLOCKS) this.blocks.splice(0, this.blocks.length - MAX_BLOCKS);
+    if (this.blocks.length > ACTIVITY_BLOCK_LIMIT)
+      this.blocks.splice(0, this.blocks.length - ACTIVITY_BLOCK_LIMIT);
   }
 
   /** Close every open block; call when the agent process has exited. */
@@ -802,6 +841,9 @@ export class ActivityRecorder implements ActivityMapperContext {
     this.dirty = false;
     return {
       blocks: this.blocks.map((block) => ({ ...block })),
+      ...(this.streamGapInvocation === undefined
+        ? {}
+        : { streamGapInvocation: this.streamGapInvocation }),
       toolCalls: this.toolCalls,
       iterations: this.iterations,
       usage: this.usage,

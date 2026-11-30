@@ -22,11 +22,13 @@ Show the job stage and elapsed time first. Use a stage counter only where record
 
 Reuse bounded activity snapshots and safe session metadata. For the selected session, derive a monotonic cursor over attributable preview entries and place recent lines in a small bounded buffer. A collapsed peek needs no transcript read. Read at a bounded cadence even during high-output sessions, and cap per-refresh work before rendering. The pause state pins the retained cursor. If retention evicts the cursor during a pause, disclose the gap and make the remaining output available.
 
-Start with attributable primary narration, approved tool labels/status, and lifecycle events. Render a child transcript only if the existing supported source independently supplies attributable, sanitized content. Show child lifecycle events and **Output unavailable** otherwise. Apply an explicit allowlist and remove terminal controls as well as secrets. Some existing snapshot text can contain tool arguments, so rendering the raw snapshot would broaden what the terminal exposes.
+Show attributable primary updates using a fixed activity label alongside allowlisted tool labels and status events. Free-form narration can echo short confidential values or paraphrase private instructions, so the terminal represents it with a generic update notice. Show child lifecycle events and **Output unavailable** when the child has no safe output source.
+
+Follow-up work on meaningful live narration should evaluate structured runtime messages with a documented privacy boundary. The terminal can display those messages once their source can protect confidential prompt content, including short values and paraphrases.
 
 ### Use the current terminal controller and input path
 
-Keep one anchored display with bounded session rows and an overflow count. Use Tab to move selection, Enter to open or close the peek, and Space to toggle follow, with help visible alongside the existing sound controls. Keep the selected key stable across refreshes. When the session leaves the active set, clear its live state and select an available row without replaying the prior tail. On narrow layouts, favor the daemon/job status and selected session over expanding the peek beyond the display budget.
+Keep one anchored display with bounded job and session windows and an overflow count. Shift the windows to keep the selected session and its next Tab target reachable. Use Tab to move selection, Enter to open or close the peek, and Space to toggle follow, with help visible alongside the existing sound controls. Keep the selected key stable across refreshes. When the session leaves the active set, clear its live state and select an available row without replaying the prior tail. On narrow layouts, favor the daemon/job status and selected session over expanding the peek beyond the display budget.
 
 Use the current capability checks for ANSI, no-color, input availability and non-interactive modes. Preserve the renderer's coalescing and backpressure behavior and the input teardown path. A missing or unreadable preview can degrade to an unavailable pane without degrading the whole dashboard.
 
