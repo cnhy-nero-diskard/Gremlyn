@@ -27,7 +27,7 @@ import {
   ResolutionOrchestrator,
 } from "../src/orchestrator/resolution.js";
 import { DelegationObserver } from "../src/agent/delegation-observer.js";
-import { writeActivity } from "../src/agent/activity.js";
+import { activityToolLabel, writeActivity } from "../src/agent/activity.js";
 import type {
   DelegationCoverageRecord,
   DelegationInvocationEnd,
@@ -41,7 +41,11 @@ import { createDefaultCommandRegistry } from "../src/ingest/commands.js";
 import { Logger } from "../src/log/logger.js";
 import { Store } from "../src/store/db.js";
 import { syncRepositories } from "../src/runtime/repositories.js";
-import { readTerminalChildLifecycle, TerminalPeek } from "../src/terminal/preview.js";
+import {
+  readTerminalChildLifecycle,
+  readTerminalPreview,
+  TerminalPeek,
+} from "../src/terminal/preview.js";
 import { readTerminalSnapshot } from "../src/terminal/projection.js";
 import type { AgentExecutor, AgentResult, AgentRunOptions, NormalizedEvent } from "../src/types.js";
 import { workspacePathFor } from "../src/workspace/worktree.js";
@@ -77,7 +81,7 @@ class SequencedOpenCodeExecutor implements AgentExecutor {
   constructor(
     private readonly steps: readonly RunStep[],
     private readonly events: string[],
-    private readonly onRunStart?: (sessionId: string | undefined) => void,
+    private readonly onRunStart?: (onLine: AgentRunOptions["onLine"]) => void,
     private readonly onRunEnd?: (sessionId: string | undefined) => void,
     private readonly runCompletionGate?: Promise<void>,
   ) {}
@@ -92,7 +96,7 @@ class SequencedOpenCodeExecutor implements AgentExecutor {
     const step = this.steps[Math.min(this.index, this.steps.length - 1)]!;
     this.index += 1;
     this.events.push(`run:start:${String(this.index)}`);
-    this.onRunStart?.(step.sessionId);
+    this.onRunStart?.(opts.onLine);
     if (step.sessionId !== undefined) {
       opts.onLine?.(JSON.stringify({ type: "session", sessionID: step.sessionId }));
     }
@@ -274,6 +278,8 @@ async function setup(options: {
   observe: "events" | "throwing" | "store";
   slowChildObservation?: boolean;
   liveChildren?: boolean;
+  holdRun?: boolean;
+  observeActivity?: (label: string) => void;
 }) {
   const gitRepo = await createTempRepo();
   const initialSha = await remoteSha(gitRepo.remotePath, gitRepo.headBranch);
@@ -318,7 +324,9 @@ async function setup(options: {
     ? server.blockNextRecordRead("ses_child_1")
     : undefined;
   const runCompletionGate =
-    options.slowChildObservation || options.liveChildren ? createDeferred() : undefined;
+    options.slowChildObservation || options.liveChildren || options.holdRun
+      ? createDeferred()
+      : undefined;
 
   const github = new FixtureGitHubClient({
     login: "gremlyn-bot",
@@ -361,10 +369,13 @@ async function setup(options: {
     ],
   });
 
+  let onAgentLine: AgentRunOptions["onLine"];
   const executor = new SequencedOpenCodeExecutor(
     options.steps,
     events,
-    () => {},
+    (onLine) => {
+      onAgentLine = onLine;
+    },
     (sessionId) => {
       if (sessionId !== undefined) server.finish(sessionId);
       if (options.liveChildren) {
@@ -406,6 +417,7 @@ async function setup(options: {
     commitAuthor: { name: "Gremlyn", email: "gremlyn@localhost" },
     managedOpenCode: { sessionHttp: () => server },
     delegationObservation: observation,
+    observeActivity: (_attemptId, block) => options.observeActivity?.(activityToolLabel(block.text)),
   });
   orchestrator.registerRepository(repository);
 
@@ -432,6 +444,10 @@ async function setup(options: {
     orchestrator,
     blockedChildRead,
     observationEnded: observationEnded.promise,
+    emitAgentLine: (line: string) => {
+      assert.ok(onAgentLine);
+      onAgentLine(line);
+    },
     releaseRun: () => runCompletionGate?.resolve(),
   };
 }
@@ -596,6 +612,44 @@ test("the durable-store adapter persists observation rows without touching safet
     .get() as { n: number };
   assert.equal(childRows.n, 0);
   data.store.close();
+});
+
+test("a quiet agent's last event reaches the terminal before the executor exits", async () => {
+  const observed: string[] = [];
+  const data = await setup({
+    steps: [{ sessionId: "ses_root_1", exitCode: 0, edit: { "resolved.txt": "ok\n" } }],
+    retries: 1,
+    observe: "store",
+    holdRun: true,
+    observeActivity: (label) => observed.push(label),
+  });
+  try {
+    const currentSession = () =>
+      readTerminalSnapshot(data.store.db, {
+        pollIntervalSec: 60,
+        readiness: "ready",
+        secrets: [],
+      }).rows.find((job) => job.id === data.queued.jobId)?.primary;
+    await waitFor(() => currentSession()?.telemetry === "fresh", { label: "verified root" });
+    const session = currentSession();
+    assert.ok(session?.sessionId);
+    for (const tool of ["bash", "read"]) {
+      data.emitAgentLine(
+        JSON.stringify({ type: "tool_use", sessionID: session.sessionId, part: { tool } }),
+      );
+    }
+    assert.deepEqual(observed, ["Tool bash"], "the burst shares the same flush interval");
+    await waitFor(() => observed.length === 2, { label: "trailing activity flush" });
+    assert.deepEqual(observed, ["Tool bash", "Tool read"]);
+    const preview = await readTerminalPreview(data.dataDir, session);
+    if (typeof preview === "string") assert.fail(preview);
+    assert.deepEqual(preview.events.map(({ line }) => line), observed);
+    assert.ok(!data.events.includes("run:end:1"), "the executor is still quiet and running");
+  } finally {
+    data.releaseRun();
+    await data.queued.completed;
+    data.store.close();
+  }
 });
 
 test("the terminal shows independently observed child lifecycle when only the real parent stream has output", async () => {
