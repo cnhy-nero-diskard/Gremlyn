@@ -2619,7 +2619,28 @@ export class ResolutionOrchestrator {
       // Follow the agent while it works. Nothing here may fail the attempt:
       // the recorder swallows unparsable lines, and a failed snapshot write is
       // logged rather than thrown — losing visibility is not losing the run.
-      const recorder = new ActivityRecorder(ACTIVITY_LINE_MAPPERS[executor.id]);
+      const prompt = buildResolutionPrompt(
+        context,
+        this.options.orchestratorLogin,
+        inheritedFailure,
+      );
+      const normalizePromptText = (text: string): string => text.replace(/\s+/g, " ").trim();
+      const privatePrompt = normalizePromptText(prompt);
+      const privateLines = prompt
+        .split("\n")
+        .map(normalizePromptText)
+        .filter((line) => line.length >= 12);
+      const recorder = new ActivityRecorder(
+        ACTIVITY_LINE_MAPPERS[executor.id],
+        undefined,
+        (text) => {
+          const narration = normalizePromptText(text);
+          return (
+            (narration.length >= 12 && privatePrompt.includes(narration)) ||
+            privateLines.some((line) => narration.includes(line))
+          );
+        },
+      );
       let lastFlush = 0;
       const flush = (): void => {
         if (!recorder.hasChanges) return;
@@ -2651,7 +2672,7 @@ export class ResolutionOrchestrator {
           model: input.model,
           provider: repository.provider,
           effort: repository.effort,
-          prompt: buildResolutionPrompt(context, this.options.orchestratorLogin, inheritedFailure),
+          prompt,
           env: agentEnv!,
           ...(configuredTimeoutSec === undefined ? {} : { timeoutSec: configuredTimeoutSec }),
           retries: this.options.retries,

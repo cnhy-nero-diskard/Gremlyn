@@ -1,12 +1,19 @@
 /* eslint-disable no-control-regex -- Tests explicitly assert terminal-control containment. */
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout } from "node:timers/promises";
+import { writeActivity } from "../src/agent/activity.js";
 import { AnchoredRenderer } from "../src/terminal/renderer.js";
 import { TerminalPresentation, snapshotLines } from "../src/terminal/controller.js";
 import { DEFAULT_TERMINAL_OPTIONS } from "../src/terminal/options.js";
-import type { TerminalSnapshot } from "../src/terminal/projection.js";
+import { readTerminalSnapshot, type TerminalSnapshot } from "../src/terminal/projection.js";
 import { Store } from "../src/store/db.js";
+import { JobStore } from "../src/store/jobs.js";
+import { recordDelegationObservation } from "../src/store/delegation-observations.js";
 
 class FakeStream extends EventEmitter {
   isTTY = true;
@@ -600,6 +607,139 @@ test("help view puts the long read-only detail command on demand and no-color re
     presentation.dispose();
     store.close();
   }
+});
+
+test("the monitor keeps the selected attempt across resize, clears its peek on exit and supports input fallback", async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "gremlyn-terminal-select-"));
+  const store = new Store({ dataDir, file: ":memory:" });
+  const stream = new FakeStream();
+  const jobs = new JobStore(store.db);
+  let now = Date.now();
+  const observedAt = new Date(now).toISOString();
+  const presentation = new TerminalPresentation(
+    { ...DEFAULT_TERMINAL_OPTIONS, presentation: "terminal", noColor: true },
+    stream,
+    { TERM: "xterm" },
+    [],
+    () => now,
+  );
+  t.after(() => {
+    presentation.dispose();
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  const repoId = Number(
+    store.db
+      .prepare(
+        `INSERT INTO repositories (owner, name, source_path, workspace_root, agent, model, provider, effort)
+     VALUES ('acme', 'widgets', 'source', 'workspaces', 'opencode', 'default', 'default', 'high')`,
+      )
+      .run().lastInsertRowid,
+  );
+  const jobsCreated: number[] = [];
+  for (const number of [1, 2]) {
+    const job = jobs.createJob({
+      repoId,
+      prNumber: number,
+      commentId: number,
+      command: "RESOLVE",
+      authorLogin: "fixture",
+      observedAt,
+    });
+    jobsCreated.push(job.jobId);
+    const { attemptId } = jobs.createAttempt({
+      jobId: job.jobId,
+      agent: "opencode",
+      model: "default",
+      provider: "default",
+      effort: "high",
+    });
+    jobs.setStatus(job.jobId, "preparing", attemptId);
+    jobs.setStatus(job.jobId, "running", attemptId);
+    const { invocationId, ordinal } = jobs.journalOpenCodeInvocation({
+      attemptId,
+      requestedSource: "default",
+    });
+    const sessionId = `ses_run${number}`;
+    jobs.recordOpenCodeInvocationLaunch({ invocationId, parentSessionId: sessionId });
+    assert.ok(
+      recordDelegationObservation(store.db, {
+        attemptId,
+        invocationOrdinal: ordinal,
+        sessionId,
+        rootSessionId: sessionId,
+        depth: 0,
+        sourceKind: "session-poll",
+        observedAt,
+        active: true,
+      }).ok,
+    );
+    writeActivity(dataDir, attemptId, {
+      updatedAt: observedAt,
+      toolCalls: 0,
+      iterations: 0,
+      usage: null,
+      blocks: [
+        {
+          seq: 1,
+          at: observedAt,
+          text: `Run ${number} narration`,
+          kind: "text",
+          done: true,
+          sessionId,
+          rootSessionId: sessionId,
+          invocation: ordinal,
+          role: "parent",
+        },
+      ],
+    });
+  }
+  const target = readTerminalSnapshot(store.db, {
+    now,
+    pollIntervalSec: 60,
+    readiness: "ready",
+    secrets: [],
+  }).rows.find((row) => row.pr === 1)?.primary;
+  assert.ok(target);
+
+  presentation.attach(store.db, 60, undefined, [repoId], dataDir);
+  presentation.setSoundControlAvailable(false);
+  now += 250;
+  presentation.controlMonitor("peek");
+  assert.doesNotMatch(stream.output.join(""), /Tab next|Following|narration/);
+
+  presentation.setSoundControlAvailable(true);
+  now += 250;
+  presentation.controlMonitor("next");
+  now += 250;
+  presentation.controlMonitor("peek");
+  assert.match(stream.output.join(""), new RegExp(`> Parent ${target.reference}`));
+  now += 250;
+  await setTimeout(300);
+  assert.match(stream.output.join(""), /Run 1 narration/);
+  assert.doesNotMatch(stream.output.join(""), /Run 2 narration/);
+
+  const beforeResize = stream.output.length;
+  stream.columns = 26;
+  stream.rows = 9;
+  stream.emit("resize");
+  now += 250;
+  presentation.controlMonitor("follow");
+  const narrow = updatedRows(stream.output.slice(beforeResize).join(""));
+  assert.ok(narrow.some((line) => line.includes(target.reference)));
+  assert.ok(narrow.filter(Boolean).length <= 7);
+  assert.ok(narrow.every((line) => line.length <= 25));
+  assert.ok(narrow.some((line) => /running (?:\[2\/5\] )?#1/.test(line)));
+
+  stream.columns = 100;
+  stream.rows = 24;
+  stream.emit("resize");
+  now += 250;
+  jobs.setStatus(jobsCreated[0]!, "cancelled", target.attemptId);
+  const beforeExit = stream.output.length;
+  presentation.setSoundControlAvailable(false);
+  presentation.setSoundControlAvailable(true);
+  assert.doesNotMatch(stream.output.slice(beforeExit).join(""), /Following|Paused|narration/);
 });
 
 test("help keeps the detail command and help/quit controls visible at short physical heights", () => {

@@ -2,11 +2,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type Database from "better-sqlite3";
 import type { FakeOutcome } from "../src/agent/fake.js";
+import {
+  ACTIVITY_BLOCK_LIMIT,
+  ActivityRecorder,
+  opencodeLineMapper,
+  writeActivity,
+} from "../src/agent/activity.js";
 import { FixtureGitHubClient } from "../src/github/fixture.js";
 import { createShutdownHandler } from "../src/index.js";
 import { createDefaultCommandRegistry } from "../src/ingest/commands.js";
@@ -15,6 +21,7 @@ import { ResolutionOrchestrator, type RuntimeRepository } from "../src/orchestra
 import { syncRepositories } from "../src/runtime/repositories.js";
 import { OperatorActionStore } from "../src/store/actions.js";
 import { Store } from "../src/store/db.js";
+import { recordDelegationObservation } from "../src/store/delegation-observations.js";
 import { JobStore } from "../src/store/jobs.js";
 import {
   AudioQueue,
@@ -28,6 +35,11 @@ import {
 import { snapshotLines, TerminalPresentation } from "../src/terminal/controller.js";
 import { resolveTerminalOptions } from "../src/terminal/options.js";
 import { readTerminalSnapshot, type TerminalSnapshot } from "../src/terminal/projection.js";
+import {
+  PREVIEW_EVENT_LIMIT,
+  PREVIEW_LINE_WIDTH,
+  readTerminalPreview,
+} from "../src/terminal/preview.js";
 import type { AgentExecutor, AgentResult, AgentRunOptions, NormalizedEvent } from "../src/types.js";
 import { createTempRepo, remoteSha, type TempRepo } from "./helpers/gitrepo.js";
 
@@ -63,10 +75,11 @@ class FakeStream extends EventEmitter {
   isTTY = false;
   columns = 120;
   rows = 30;
+  blocked = false;
   readonly output: string[] = [];
   write(text: string): boolean {
     this.output.push(text);
-    return true;
+    return !this.blocked;
   }
 }
 
@@ -181,6 +194,7 @@ const ASSETS_DIR = resolveTerminalAssetsDir();
 const SECRETS = ["fixture-secret"];
 
 interface DaemonFixture {
+  dataDir: string;
   store: Store;
   gitRepo: TempRepo;
   repository: RuntimeRepository;
@@ -326,9 +340,16 @@ async function createDaemon(
       }),
   );
   presentation.setReadiness("ready");
-  presentation.attach(store.db, 60, () => outcomes.scan(options.sound ?? false, false));
+  presentation.attach(
+    store.db,
+    60,
+    () => outcomes.scan(options.sound ?? false, false),
+    undefined,
+    dataDir,
+  );
   let closed = false;
   return {
+    dataDir,
     store,
     gitRepo,
     repository,
@@ -354,6 +375,101 @@ async function createDaemon(
     },
   };
 }
+
+test("sustained output and blocked terminal writes leave job execution, logs and shutdown independent", async () => {
+  const fixture = await createDaemon({
+    presentation: "terminal",
+    validationCommands: [[process.execPath, "-e", "process.exit(0)"]],
+  });
+  const gate = deferred<void>();
+  fixture.executor.gate = gate.promise;
+  try {
+    const [queued] = await fixture.orchestrator.handleEvent(fixture.repository, fixture.event);
+    assert.ok(queued);
+    await waitFor(() => fixture.executor.runs.length === 1, "agent launch");
+    const job = new JobStore(fixture.store.db);
+    const attemptId = job.listAttempts(queued.jobId)[0]!.id;
+    const { invocationId, ordinal } = job.journalOpenCodeInvocation({
+      attemptId,
+      requestedSource: "default",
+    });
+    const sessionId = "ses_flood_fixture";
+    job.recordOpenCodeInvocationLaunch({ invocationId, parentSessionId: sessionId });
+    assert.ok(
+      recordDelegationObservation(fixture.store.db, {
+        attemptId,
+        invocationOrdinal: ordinal,
+        sessionId,
+        rootSessionId: sessionId,
+        depth: 0,
+        sourceKind: "session-poll",
+        observedAt: new Date().toISOString(),
+        active: true,
+      }).ok,
+    );
+    const session = terminalSnapshot(fixture).rows[0]?.primary;
+    assert.ok(session);
+
+    fixture.stream.blocked = true;
+    const beforeBlock = fixture.stream.output.length;
+    fixture.presentation.setSoundControlAvailable(true);
+    await waitFor(() => fixture.stream.output.length > beforeBlock, "first blocked terminal write");
+    const accepted = fixture.stream.output.length;
+    fixture.presentation.controlMonitor("peek");
+    const recorder = new ActivityRecorder(opencodeLineMapper);
+    const padding = "verbose fixture ".repeat(200);
+    const attribution = {
+      sessionId,
+      rootSessionId: sessionId,
+      invocation: ordinal,
+      role: "parent",
+    } as const;
+    for (let batch = 0; batch < 8; batch++) {
+      for (let seq = 0; seq < 300; seq++) {
+        recorder.push(
+          JSON.stringify({
+            type: "text",
+            sessionID: sessionId,
+            timestamp: Date.now(),
+            part: { text: `Batch ${batch} event ${seq} ${padding}` },
+          }),
+          attribution,
+        );
+      }
+      const snapshot = recorder.snapshot();
+      assert.equal(snapshot.blocks.length, ACTIVITY_BLOCK_LIMIT);
+      writeActivity(fixture.dataDir, attemptId, snapshot);
+      const result = await readTerminalPreview(fixture.dataDir, session, []);
+      if (typeof result === "string") assert.fail(result);
+      assert.equal(result.events.length, PREVIEW_EVENT_LIMIT);
+      assert.equal(result.events.at(-1)?.seq, (batch + 1) * 300);
+      assert.ok(result.events.every(({ line }) => line.length <= PREVIEW_LINE_WIDTH));
+      fixture.logger.warn("busy fixture diagnostic", { batch });
+    }
+    assert.equal(fixture.stream.output.length, accepted);
+    gate.resolve();
+    assert.equal((await queued.completed).kind, "completed");
+    assert.equal(jobStatus(fixture.store.db, queued.jobId), "succeeded");
+    assert.equal(job.getAttempt(attemptId).pushed, 1);
+    const events = fixture.store.db.prepare("SELECT event FROM log_entries").pluck().all();
+    assert.ok(events.includes("validation completed"));
+    assert.ok(events.includes("job completed"));
+    assert.equal(events.filter((event) => event === "busy fixture diagnostic").length, 8);
+    fixture.cleanup();
+    fixture.stream.blocked = false;
+    fixture.stream.emit("drain");
+    assert.equal(
+      fixture.stream.output.length,
+      accepted,
+      "shutdown drops all pending screen writes",
+    );
+    assert.equal(fixture.stream.listenerCount("drain"), 0);
+  } finally {
+    gate.resolve();
+    fixture.cleanup();
+    rmSync(fixture.dataDir, { recursive: true, force: true });
+  }
+});
 
 function jobStatus(db: Database.Database, jobId: number): string {
   const row = db.prepare("SELECT status FROM jobs WHERE id = ?").get(jobId) as

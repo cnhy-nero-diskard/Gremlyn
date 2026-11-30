@@ -57,6 +57,8 @@ export interface ActivityBlock {
   text: string;
   /** Set once the agent closes the block; an open block is still growing. */
   done: boolean;
+  /** The narration reproduces text from the private request. */
+  privatePrompt?: true;
   /** Verified attribution, present only after observer verification. */
   sessionId?: string;
   rootSessionId?: string;
@@ -83,7 +85,7 @@ const CLINE_CONTENT_KINDS: Record<string, ActivityKind> = {
 /** Cap a single block so one runaway output cannot fill the console or disk. */
 const MAX_BLOCK_CHARS = 20_000;
 /** Cap total retained blocks; the newest are what an operator is watching. */
-const MAX_BLOCKS = 200;
+export const ACTIVITY_BLOCK_LIMIT = 200;
 
 function clamp(text: string): string {
   return text.length <= MAX_BLOCK_CHARS
@@ -573,6 +575,8 @@ export function opencodeLineMapper(line: string, ctx: ActivityMapperContext): vo
   switch (event.type) {
     case "text": {
       const part = event.part as Record<string, unknown> | undefined;
+      const role = part?.role ?? event.role;
+      if (role !== undefined && role !== "assistant") return;
       if (typeof part?.text === "string") ctx.pushClosedBlock("text", at, part.text);
       return;
     }
@@ -689,6 +693,7 @@ export class ActivityRecorder implements ActivityMapperContext {
   constructor(
     private readonly mapper: ActivityLineMapper = clineLineMapper,
     sessionReader?: ActivityLineSessionReader,
+    private readonly isPrivatePrompt?: (text: string) => boolean,
   ) {
     this.sessionReader = sessionReader ?? lineSessionReaderFor(mapper);
   }
@@ -781,12 +786,16 @@ export class ActivityRecorder implements ActivityMapperContext {
   }
 
   pushClosedBlock(kind: ActivityKind, at: string, text: string): void {
+    const bounded = clamp(text);
+    const privatePrompt =
+      kind === "text" && this.attributed.sessionId !== undefined && this.isPrivatePrompt?.(bounded);
     this.blocks.push({
       seq: ++this.seq,
       kind,
       at,
-      text: clamp(text),
+      text: bounded,
       done: true,
+      ...(privatePrompt ? { privatePrompt: true } : {}),
       ...this.attributionFields(),
     });
     this.trimBlocks();
@@ -811,7 +820,8 @@ export class ActivityRecorder implements ActivityMapperContext {
   }
 
   private trimBlocks(): void {
-    if (this.blocks.length > MAX_BLOCKS) this.blocks.splice(0, this.blocks.length - MAX_BLOCKS);
+    if (this.blocks.length > ACTIVITY_BLOCK_LIMIT)
+      this.blocks.splice(0, this.blocks.length - ACTIVITY_BLOCK_LIMIT);
   }
 
   /** Close every open block; call when the agent process has exited. */

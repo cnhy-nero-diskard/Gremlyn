@@ -329,6 +329,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       config.pollIntervalSec,
       () => outcomes.scan(soundEnabled, soundMuted),
       repositories.map((repository) => repository.id),
+      config.dataDir,
     );
     const registry = createDefaultCommandRegistry();
     const orchestrator = new ResolutionOrchestrator({
@@ -574,6 +575,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       },
       onStop: onSignal,
       onHelp: () => presentation.toggleHelp(),
+      onMonitor: (action) => presentation.controlMonitor(action),
       onAvailability: (available) => presentation.setSoundControlAvailable(available),
     });
 

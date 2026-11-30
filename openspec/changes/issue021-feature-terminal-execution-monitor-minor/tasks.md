@@ -7,9 +7,9 @@
 
 ## 2. Selectable output peek
 
-- [ ] 2.1 Read only bounded attribution-checked preview data for the selected session, and verify event ordering, missing or partially written snapshots, truncation, credential and prompt exclusion, and removal of dynamic terminal controls.
-- [ ] 2.2 Extend the existing terminal input path for selection, peek, and follow, and verify keyboard behavior, pause eviction, resize, narrow-layout clipping, fallback when input is unavailable, and retained sound controls.
-- [ ] 2.3 Exercise sustained high-volume output and blocked terminal writes to verify bounded retention and refresh work while job completion, logging, and shutdown continue.
+- [x] 2.1 Read only bounded attribution-checked preview data for the selected session, and verify event ordering, missing or partially written snapshots, truncation, credential and prompt exclusion, and removal of dynamic terminal controls.
+- [x] 2.2 Extend the existing terminal input path for selection, peek, and follow, and verify keyboard behavior, pause eviction, resize, narrow-layout clipping, fallback when input is unavailable, and retained sound controls.
+- [x] 2.3 Exercise sustained high-volume output and blocked terminal writes to verify bounded retention and refresh work while job completion, logging, and shutdown continue.
 
 ## 3. Live children and presentation compatibility
 

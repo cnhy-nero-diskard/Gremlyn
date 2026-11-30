@@ -164,8 +164,10 @@ const TERMINAL_STATUS_SQL = "('succeeded', 'failed', 'cancelled', 'interrupted')
  * patterns.
  */
 /* eslint-disable no-control-regex */
-const OSC_SEQUENCE = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
-const CSI_SEQUENCE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+const OSC_SEQUENCE = /(?:\u001b\]|\u009d)[^\u0007\u001b\u009c]*(?:\u0007|\u001b\\|\u009c|$)/g;
+const STRING_SEQUENCE =
+  /(?:\u001b[PX^_]|[\u0090\u0098\u009e\u009f])[^\u001b\u009c]*(?:\u001b\\|\u009c|$)/g;
+const CSI_SEQUENCE = /(?:\u001b\[|\u009b)[0-?]*[ -/]*(?:[@-~]|$)/g;
 const SINGLE_ESCAPE = /\u001b[@-Z\\-_]/g;
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/g;
 const NON_ASCII = /[^\u0020-\u007e]/g;
@@ -190,6 +192,7 @@ export function sanitizeTerminalText(
       : DEFAULT_TERMINAL_TEXT_LENGTH;
   let out = String(text);
   out = out.replace(OSC_SEQUENCE, "");
+  out = out.replace(STRING_SEQUENCE, "");
   out = out.replace(CSI_SEQUENCE, "");
   out = out.replace(SINGLE_ESCAPE, "");
   out = out.replace(CONTROL_CHARACTERS, " ");

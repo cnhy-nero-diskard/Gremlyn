@@ -407,3 +407,31 @@ test("nextSoundState opts in when disabled and otherwise toggles mute", () => {
     message: "sound on",
   });
 });
+
+test("monitor keys share raw mode with sound and help, with one action for CRLF", () => {
+  const input = new FakeInput();
+  const actions: string[] = [];
+  const install = (interactive: boolean) =>
+    installSoundInput({
+      input,
+      interactive,
+      enabled: false,
+      muted: false,
+      onMonitor: (action) => actions.push(action),
+      onChange: () => actions.push("sound"),
+      onHelp: () => actions.push("help"),
+      onStop: () => actions.push("stop"),
+    });
+  const skipped = install(false);
+  input.press("\t\r ");
+  assert.deepEqual(actions, []);
+  skipped();
+  const dispose = install(true);
+  input.press("\t\r");
+  input.press("\n m?\r\n\x03");
+  assert.deepEqual(actions, ["next", "peek", "follow", "sound", "help", "peek", "stop"]);
+  dispose();
+  input.press("\t\r ");
+  assert.equal(actions.length, 7);
+  assert.deepEqual(input.rawModeChanges, [true, false]);
+});
