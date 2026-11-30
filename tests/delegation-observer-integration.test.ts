@@ -27,6 +27,7 @@ import {
   ResolutionOrchestrator,
 } from "../src/orchestrator/resolution.js";
 import { DelegationObserver } from "../src/agent/delegation-observer.js";
+import { writeActivity } from "../src/agent/activity.js";
 import type {
   DelegationCoverageRecord,
   DelegationInvocationEnd,
@@ -40,9 +41,13 @@ import { createDefaultCommandRegistry } from "../src/ingest/commands.js";
 import { Logger } from "../src/log/logger.js";
 import { Store } from "../src/store/db.js";
 import { syncRepositories } from "../src/runtime/repositories.js";
+import { readTerminalChildLifecycle, TerminalPeek } from "../src/terminal/preview.js";
+import { readTerminalSnapshot } from "../src/terminal/projection.js";
 import type { AgentExecutor, AgentResult, AgentRunOptions, NormalizedEvent } from "../src/types.js";
 import { workspacePathFor } from "../src/workspace/worktree.js";
 import { createTempRepo, remoteSha } from "./helpers/gitrepo.js";
+import { waitFor } from "./helpers/delegation-integration.js";
+import { setImmediate } from "node:timers/promises";
 
 /* ------------------------------------------------------------------ *
  * Scripted executor: one run per invocation, distinct session ids
@@ -148,12 +153,13 @@ class RootOnlySessionServer implements ManagedSessionHttp {
   }
 
   finish(id: string, outcome: "succeeded" | "failed" | "interrupted" = "succeeded"): void {
-    this.sessions.set(id, { outcome });
+    this.sessions.set(id, { ...this.sessions.get(id), outcome });
     this.active.delete(id);
   }
 
-  addChild(id: string, parentId: string): void {
-    this.sessions.set(id, { parentId, outcome: "succeeded" });
+  addChild(id: string, parentId: string, running = false): void {
+    this.sessions.set(id, running ? { parentId } : { parentId, outcome: "succeeded" });
+    if (running) this.active.add(id);
   }
 
   blockNextRecordRead(id: string): { started: Promise<void>; release: () => void } {
@@ -267,6 +273,7 @@ async function setup(options: {
   retries: number;
   observe: "events" | "throwing" | "store";
   slowChildObservation?: boolean;
+  liveChildren?: boolean;
 }) {
   const gitRepo = await createTempRepo();
   const initialSha = await remoteSha(gitRepo.remotePath, gitRepo.headBranch);
@@ -303,14 +310,15 @@ async function setup(options: {
   // a provably quiescent root.
   server.addRunning("ses_root_1");
   server.addRunning("ses_root_2");
-  if (options.slowChildObservation) {
-    server.addChild("ses_child_1", "ses_root_1");
-    server.addChild("ses_child_2", "ses_root_1");
+  if (options.slowChildObservation || options.liveChildren) {
+    server.addChild("ses_child_1", "ses_root_1", options.liveChildren);
+    server.addChild("ses_child_2", "ses_root_1", options.liveChildren);
   }
   const blockedChildRead = options.slowChildObservation
     ? server.blockNextRecordRead("ses_child_1")
     : undefined;
-  const runCompletionGate = options.slowChildObservation ? createDeferred() : undefined;
+  const runCompletionGate =
+    options.slowChildObservation || options.liveChildren ? createDeferred() : undefined;
 
   const github = new FixtureGitHubClient({
     login: "gremlyn-bot",
@@ -359,6 +367,10 @@ async function setup(options: {
     () => {},
     (sessionId) => {
       if (sessionId !== undefined) server.finish(sessionId);
+      if (options.liveChildren) {
+        server.finish("ses_child_1");
+        server.finish("ses_child_2");
+      }
     },
     runCompletionGate?.promise,
   );
@@ -584,6 +596,66 @@ test("the durable-store adapter persists observation rows without touching safet
     .get() as { n: number };
   assert.equal(childRows.n, 0);
   data.store.close();
+});
+
+test("the terminal shows independently observed child lifecycle when only the real parent stream has output", async () => {
+  const data = await setup({
+    steps: [{ sessionId: "ses_root_1", exitCode: 0, edit: { "resolved.txt": "ok\n" } }],
+    retries: 1,
+    observe: "store",
+    liveChildren: true,
+  });
+  try {
+    const current = () =>
+      readTerminalSnapshot(data.store.db, {
+        pollIntervalSec: 60,
+        readiness: "ready",
+        secrets: [],
+      }).rows.find((job) => job.id === data.queued.jobId);
+    await waitFor(
+      () => current()?.children?.filter((session) => session.state === "running").length === 2,
+      "two independently observed live child sessions",
+    );
+    const job = current();
+    const primary = job?.primary;
+    const child = job?.children?.[0];
+    assert.ok(primary && child);
+    assert.equal(child.invocationOrdinal, primary.invocationOrdinal);
+    const at = new Date().toISOString();
+    writeActivity(data.dataDir, primary.attemptId, {
+      iterations: 1,
+      toolCalls: 0,
+      usage: null,
+      updatedAt: at,
+      blocks: [
+        {
+          seq: 1,
+          at,
+          kind: "text",
+          text: "Parent stream only",
+          done: true,
+          role: "parent",
+          sessionId: primary.sessionId!,
+          rootSessionId: primary.sessionId!,
+          invocation: primary.invocationOrdinal!,
+        },
+      ],
+    });
+    const peek = new TerminalPeek(async (session) =>
+      readTerminalChildLifecycle(data.store.db, session),
+    );
+    peek.select(child.key);
+    peek.refresh(child, Date.now());
+    await setImmediate();
+    const preview = peek.lines(child, 6).join("\n");
+    assert.match(preview, /Output unavailable/);
+    assert.match(preview, /Observed running/);
+    assert.doesNotMatch(preview, /Parent stream only|ses_child/);
+  } finally {
+    data.releaseRun();
+    await data.queued.completed;
+    data.store.close();
+  }
 });
 
 test("the store adapter writes missing evidence without resurrecting a live state", async () => {

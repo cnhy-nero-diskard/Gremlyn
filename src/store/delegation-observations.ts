@@ -2110,6 +2110,28 @@ export function readDelegationSession(
   };
 }
 
+/** Display window for descendants whose edges were verified by live observation. */
+export function readDelegationChildren(
+  db: Database.Database,
+  root: DelegationObservationNode,
+  limit: number,
+): { nodes: DelegationObservationNode[]; omitted: number } {
+  const rows = db
+    .prepare(
+      `SELECT ${NODE_COLUMNS}, COUNT(*) OVER () AS total
+     FROM delegation_observation_nodes
+     WHERE attempt_id = ? AND invocation_ordinal = ? AND root_session_id = ?
+       AND session_id != root_session_id AND parent_session_id IS NOT NULL AND depth > 0
+       AND source_kind IN ('session-poll', 'event-stream')
+     ORDER BY current_outcome IS NOT NULL, id
+     LIMIT ?`,
+    )
+    .all(root.attemptId, root.invocationOrdinal, root.sessionId, limit) as (NodeRow & {
+    total: number;
+  })[];
+  return { nodes: rows.map(mapNodeRow), omitted: (rows[0]?.total ?? 0) - rows.length };
+}
+
 /** Read a node's bounded transition history in chronological order. */
 export function readDelegationTransitions(
   db: Database.Database,

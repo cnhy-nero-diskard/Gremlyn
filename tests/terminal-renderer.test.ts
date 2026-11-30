@@ -274,6 +274,36 @@ test("JSON pathway keeps legacy flattened fields and has no controls; unsafe ter
   }
 });
 
+test("redirected output and CI preserve JSON without starting the session monitor", () => {
+  for (const [isTTY, env] of [
+    [false, { TERM: "xterm" }],
+    [true, { TERM: "xterm", CI: "true" }],
+  ] as const) {
+    const stream = new FakeStream();
+    stream.isTTY = isTTY;
+    const presentation = new TerminalPresentation(DEFAULT_TERMINAL_OPTIONS, stream, env);
+    const store = new Store({ dataDir: "unused", file: ":memory:" });
+    try {
+      presentation.attach(store.db, 60, undefined, undefined, "unused");
+      presentation.setReadiness("ready");
+      presentation.setSoundControlAvailable(true);
+      presentation.controlMonitor("peek");
+      presentation.toggleHelp();
+      presentation.sink({ at: "fixture", level: "info", event: "daemon ready", fields: {} });
+      assert.equal(presentation.interactive, false);
+      assert.deepEqual(
+        stream.output.map((line) => JSON.parse(line)),
+        [{ at: "fixture", level: "info", event: "daemon ready" }],
+      );
+      assert.doesNotMatch(stream.output.join(""), /\x1b/);
+      assert.equal(stream.listenerCount("resize"), 0);
+    } finally {
+      presentation.dispose();
+      store.close();
+    }
+  }
+});
+
 function snapshotRow(
   id: number,
   lane: "active" | "queued" | "recent",
@@ -599,6 +629,10 @@ test("help view puts the long read-only detail command on demand and no-color re
     assert.match(help, /Read-only display/);
     assert.match(help, /\? \/ h Return to dashboard/);
     assert.match(help, /q Graceful shutdown/);
+    assert.match(help, /Tab Select session \| Enter Open or close peek/);
+    assert.match(help, /Space Pause or resume follow/);
+    assert.match(help, /Stale or unavailable telemetry/);
+    assert.match(help, /Child peeks show observed status/);
     assert.doesNotMatch(help, /\x1b\[(?:1|31|32|33)m/);
     now = 500;
     presentation.toggleHelp();

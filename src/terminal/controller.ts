@@ -6,6 +6,7 @@ import { createRedactor, redactStructuredFields } from "../log/redact.js";
 import { AnchoredRenderer, type PresentationStream } from "./renderer.js";
 import {
   DEFAULT_TERMINAL_ROW_LIMIT,
+  jobSessions,
   readTerminalSnapshot,
   sanitizeTerminalText,
   type TerminalJobRow,
@@ -16,7 +17,12 @@ import {
 import { resolvePresentation, type TerminalOptions } from "./options.js";
 import { formatStartupDiagnostic, type StartupStage } from "./diagnostics.js";
 import type { TerminalMonitorAction } from "./input.js";
-import { PREVIEW_LINE_LIMIT, readTerminalPreview, TerminalPeek } from "./preview.js";
+import {
+  PREVIEW_LINE_LIMIT,
+  readTerminalChildLifecycle,
+  readTerminalPreview,
+  TerminalPeek,
+} from "./preview.js";
 
 /** Idle indicator shown while no active or queued work exists. */
 const IDLE_LINE = "Idle. Waiting for authorized review commands.";
@@ -85,18 +91,13 @@ function sessionLines(
         : `${session.activityLabel ?? "last activity"} ${age} ago`;
   }
   const cancellation = session.cancellationRequested ? " | cancel requested" : "";
-  const role = columns < 28 ? "" : "Parent ";
+  const role = columns < 28 ? "" : session.role === "parent" ? "Parent " : "Child ";
   const heading = `${selected ? "> " : ""}${role}${session.reference} | ${state}${cancellation}`;
   const summary = `${heading} | ${elapsed} | ${identity}`;
-  const detail = `${activity} | ${telemetry} | delegation ${delegation ?? "unavailable"}`;
+  const coverage = session.role === "parent" ? [`delegation ${delegation ?? "unavailable"}`] : [];
+  const detail = [activity, telemetry, ...coverage].join(" | ");
   if (columns >= 64) return [summary, detail];
-  return [
-    heading,
-    `${elapsed} | ${identity}`,
-    telemetry,
-    activity,
-    `delegation ${delegation ?? "unavailable"}`,
-  ];
+  return [heading, `${elapsed} | ${identity}`, telemetry, activity, ...coverage];
 }
 
 function fitText(text: string, width: number): string {
@@ -182,6 +183,10 @@ function helpLines(columns: number, rowBudget: number): string[] {
     wrapText("Read-only display; no job actions are available here.", width),
     wrapText("m Enable sound or toggle mute", width),
     wrapText("Ctrl+C Stop; repeat requests retain escalation", width),
+    wrapText("Tab Select session | Enter Open or close peek", width),
+    wrapText("Space Pause or resume follow", width),
+    wrapText("Stale or unavailable telemetry leaves current activity unknown.", width),
+    wrapText("Child peeks show observed status. Child output depends on runtime support.", width),
   ];
   const included: boolean[] = [];
   for (const [index, group] of optional.entries()) {
@@ -195,8 +200,7 @@ function helpLines(columns: number, rowBudget: number): string[] {
     ...details,
     ...(included[1] ? (optional[1] ?? []) : []),
     ...controls,
-    ...(included[2] ? (optional[2] ?? []) : []),
-    ...(included[3] ? (optional[3] ?? []) : []),
+    ...optional.slice(2).flatMap((group, index) => (included[index + 2] ? group : [])),
   ];
 }
 
@@ -280,15 +284,16 @@ function compactSnapshotLines(
   columns: number,
   controlsAvailable: boolean,
   focused?: TerminalJobRow,
+  selected?: TerminalSession,
 ): string[] {
   const keys = shortcutLines(columns, controlsAvailable);
   const primary = compactWorkLine(snapshot, columns, focused);
   const lines = [`Gremlyn | ${snapshot.readiness}`, primary];
   const optional = [
     `Health: ${snapshot.connection.toUpperCase()}`,
-    ...(focused === undefined
+    ...(selected === undefined
       ? []
-      : sessionLines(focused.primary, focused.delegation, columns, true).slice(0, 1)),
+      : sessionLines(selected, focused?.delegation, columns, true).slice(0, 1)),
     ...(snapshot.latestCompletion !== null && snapshot.rows.length > 0
       ? [completionLine(snapshot.latestCompletion, columns)]
       : []),
@@ -303,7 +308,7 @@ function compactSnapshotLines(
 }
 
 interface MonitorView {
-  selectedKey: string;
+  selected: TerminalSession;
   peek?: TerminalPeek;
 }
 
@@ -326,23 +331,35 @@ export function snapshotLines(
     monitor !== undefined,
   );
   const active = snapshot.rows.filter((job) => job.lane === "active");
+  const selected = monitor?.selected;
   const focused =
-    monitor === undefined
-      ? undefined
-      : active.find((job) => job.primary?.key === monitor.selectedKey);
+    selected &&
+    active.find((job) => jobSessions(job).some((session) => session.key === selected.key));
   const queued = snapshot.rows.filter((job) => job.lane === "queued");
   const totalRows = snapshot.rows.length;
   const minimumWorkCost =
     totalRows === 0 ? 1 : 1 + (snapshot.activeCount + snapshot.queuedCount > 1 ? 2 : 1);
-  if (controlsReady && budget < header.length + minimumWorkCost)
-    return compactSnapshotLines(snapshot, sound, budget, columns, controlsAvailable, focused);
+  const summaryCost = focused === undefined ? 0 : 1;
+  if (controlsReady && budget < header.length + minimumWorkCost + summaryCost)
+    return compactSnapshotLines(
+      snapshot,
+      sound,
+      budget,
+      columns,
+      controlsAvailable,
+      focused,
+      selected,
+    );
   if (budget <= header.length) return header.slice(0, budget);
 
   const available = budget - header.length;
-  const previewBudget =
-    monitor?.peek?.open && focused?.primary
-      ? Math.min(1 + PREVIEW_LINE_LIMIT, Math.max(0, available - minimumWorkCost - 1))
-      : 0;
+  const peekLines =
+    selected && focused
+      ? (monitor?.peek?.lines(
+          selected,
+          Math.min(1 + PREVIEW_LINE_LIMIT, Math.max(0, available - minimumWorkCost - 1)),
+        ) ?? [])
+      : [];
   const completion = snapshot.latestCompletion;
   const body: string[] = [];
 
@@ -362,45 +379,78 @@ export function snapshotLines(
     // Priority: maximize current work rows first; the single completion is
     // appended only when it fits afterward.
     let shown = totalRows;
-    const summaryCost = focused === undefined ? 0 : 1;
-    while (shown > 1 && workCost(shown) + summaryCost > available - previewBudget) shown -= 1;
-    if (workCost(shown) > available - previewBudget) shown = 0;
+    const workBudget = available - peekLines.length;
+    while (shown > 1 && workCost(shown) + summaryCost > workBudget) shown -= 1;
+    if (workCost(shown) > workBudget) shown = 0;
 
     if (focused !== undefined && active.indexOf(focused) >= shown) {
       active.splice(active.indexOf(focused), 1);
       active.unshift(focused);
     }
 
-    const sessionRows = active
-      .slice(0, shown)
-      .map((job) => sessionLines(job.primary, job.delegation, columns, job === focused));
-    let sessionBudget = available - previewBudget - workCost(shown);
-    const sessionCounts = sessionRows.map(() => 0);
-    const focusedIndex = focused === undefined ? -1 : active.indexOf(focused);
-    if (sessionBudget > 0 && focusedIndex >= 0 && focusedIndex < shown) {
-      sessionCounts[focusedIndex] = 1;
+    const sessionGroups = active.slice(0, shown).map((job) => {
+      const entries: (TerminalSession | undefined)[] =
+        job.primary === undefined ? [undefined] : jobSessions(job);
+      return entries.map((session) => ({
+        session,
+        lines: sessionLines(
+          session,
+          job.delegation,
+          columns,
+          session !== undefined && session.key === selected?.key,
+        ),
+        visible: 0,
+      }));
+    });
+    const sessionRows = sessionGroups.flat();
+    let sessionBudget = workBudget - workCost(shown);
+    let omittedSessions = active.reduce(
+      (total, job) => total + jobSessions(job).length + (job.childOverflow ?? 0),
+      0,
+    );
+    const projectedSessions = sessionRows.filter((entry) => entry.session !== undefined).length;
+    const discloseOmittedSessions =
+      (omittedSessions > projectedSessions || omittedSessions > sessionBudget) &&
+      sessionBudget > summaryCost;
+    if (discloseOmittedSessions) sessionBudget -= 1;
+    const focusedRow = sessionRows.find(
+      (entry) => entry.session !== undefined && entry.session.key === selected?.key,
+    );
+    const parents = sessionGroups.flatMap((group) => group.slice(0, 1));
+    for (const entry of [focusedRow, ...parents, ...sessionRows]) {
+      if (sessionBudget === 0) break;
+      if (entry === undefined || entry.visible > 0 || entry.lines.length === 0) continue;
+      entry.visible = 1;
       sessionBudget -= 1;
+      if (entry.session !== undefined) omittedSessions -= 1;
     }
     for (
-      let depth = 0;
-      sessionBudget > 0 && sessionRows.some((lines) => lines.length > depth);
+      let depth = 1;
+      sessionBudget > 0 && sessionRows.some((entry) => entry.lines.length > depth);
       depth++
     ) {
-      for (const [index, lines] of sessionRows.entries()) {
+      for (const entry of sessionRows) {
         if (sessionBudget === 0) break;
-        if (lines.length > depth && (sessionCounts[index] ?? 0) <= depth) {
-          sessionCounts[index] = depth + 1;
+        if (entry.lines.length > depth && entry.visible === depth) {
+          entry.visible += 1;
           sessionBudget -= 1;
         }
       }
     }
     let emitted = 0;
     if (shown > 0 && active.length > 0) {
-      body.push(`Active (${snapshot.activeCount})`);
+      const allJobsShown = snapshot.overflow === 0 && totalRows === shown;
+      const more =
+        !discloseOmittedSessions && allJobsShown && omittedSessions > 0
+          ? ` | +${omittedSessions} sessions`
+          : "";
+      body.push(`Active (${snapshot.activeCount})${more}`);
       for (const job of active) {
         if (emitted >= shown) break;
         body.push(workLine(job, columns));
-        body.push(...(sessionRows[emitted]?.slice(0, sessionCounts[emitted]) ?? []));
+        for (const entry of sessionGroups[emitted] ?? []) {
+          body.push(...entry.lines.slice(0, entry.visible));
+        }
         emitted += 1;
       }
     }
@@ -415,14 +465,18 @@ export function snapshotLines(
     // Exact: the full current counts minus the rows actually rendered. Terminal
     // history never contributes to this number.
     const omitted = snapshot.activeCount + snapshot.queuedCount - emitted;
-    if (omitted > 0) body.push(`... ${omitted} more active/queued`);
+    if (omitted > 0) {
+      const more =
+        !discloseOmittedSessions && omittedSessions > 0 ? ` | +${omittedSessions} sessions` : "";
+      body.push(`... ${omitted} more active/queued${more}`);
+    }
+    if (discloseOmittedSessions)
+      body.push(`... ${omittedSessions} more session${omittedSessions === 1 ? "" : "s"}`);
   } else {
     body.push(IDLE_LINE);
   }
 
-  if (focused?.primary && previewBudget > 0) {
-    body.push(...(monitor?.peek?.lines(focused.primary, previewBudget) ?? []));
-  }
+  body.push(...peekLines);
   // At most one latest completion, and only when the row budget allows it.
   if (completion !== null && body.length < available)
     body.push(completionLine(completion, columns));
@@ -592,8 +646,10 @@ export class TerminalPresentation {
   ): void {
     if (this.stopped || this.timer) return;
     if (this.mode === "terminal" && dataDir !== undefined)
-      this.peek = new TerminalPeek((session) =>
-        readTerminalPreview(dataDir, session, this.secrets),
+      this.peek = new TerminalPeek(async (session) =>
+        session.role === "child"
+          ? readTerminalChildLifecycle(db, session)
+          : readTerminalPreview(dataDir, session, this.secrets),
       );
     this.observe = observe;
     const refresh = (): void => {
@@ -617,7 +673,7 @@ export class TerminalPresentation {
         });
         this.sessions =
           this.soundControlAvailable && this.peek !== undefined
-            ? snapshot.rows.flatMap((job) => (job.primary === undefined ? [] : [job.primary]))
+            ? snapshot.rows.flatMap(jobSessions)
             : [];
         if (!this.sessions.some((session) => session.key === this.selectedKey)) {
           this.peek?.select();
@@ -638,7 +694,7 @@ export class TerminalPresentation {
               selected === undefined
                 ? undefined
                 : {
-                    selectedKey: selected.key,
+                    selected,
                     ...(this.peek === undefined ? {} : { peek: this.peek }),
                   },
             );

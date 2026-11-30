@@ -1,5 +1,6 @@
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
+import type Database from "better-sqlite3";
 import {
   ACTIVITY_BLOCK_LIMIT,
   activityPath,
@@ -7,6 +8,7 @@ import {
   redactCredentials,
 } from "../agent/activity.js";
 import { createRedactor } from "../log/redact.js";
+import { readDelegationTransitions } from "../store/delegation-observations.js";
 import { sanitizeTerminalText, type TerminalSession } from "./projection.js";
 
 // Bound allocation and parsing even when the file grows between stat and read.
@@ -106,7 +108,8 @@ export async function readTerminalPreview(
   session: TerminalSession,
   secrets: readonly string[],
 ): Promise<PreviewRead> {
-  if (session.sessionId === null || session.invocationOrdinal === null) return "unavailable";
+  if (session.role !== "parent" || session.sessionId === null || session.invocationOrdinal === null)
+    return "unavailable";
   try {
     const file = await open(
       activityPath(dataDir, session.attemptId),
@@ -133,6 +136,37 @@ export async function readTerminalPreview(
   } catch {
     return "unavailable";
   }
+}
+
+/** The child observer supplies lifecycle evidence for its exact session, with no transcript source. */
+export function readTerminalChildLifecycle(
+  db: Database.Database,
+  session: TerminalSession,
+): PreviewRead {
+  if (session.role !== "child" || session.sessionId === null || session.invocationOrdinal === null)
+    return "unavailable";
+  const transitions = readDelegationTransitions(db, {
+    attemptId: session.attemptId,
+    invocationOrdinal: session.invocationOrdinal,
+    sessionId: session.sessionId,
+    limit: PREVIEW_EVENT_LIMIT + 1,
+  });
+  const events = transitions.slice(-PREVIEW_EVENT_LIMIT).map((transition) => {
+    const state = /^(invoked|running|idle|succeeded|failed|interrupted|unknown)$/.test(
+      transition.state,
+    )
+      ? transition.state
+      : "unknown";
+    const cancellation = transition.cancellationRequested ? " | cancel requested" : "";
+    return { seq: transition.id, line: `Observed ${state}${cancellation}` };
+  });
+  return {
+    events,
+    firstSeq: events[0]?.seq ?? 0,
+    lastSeq: events.at(-1)?.seq ?? 0,
+    truncated: transitions.length > PREVIEW_EVENT_LIMIT,
+    gap: false,
+  };
 }
 
 /** One selected peek and at most one asynchronous read, including across selection changes. */
@@ -205,6 +239,7 @@ export class TerminalPeek {
       pausedAt === undefined ? events : events.filter((event) => event.seq <= pausedAt);
     const status = pausedAt === undefined ? "Following" : "Paused";
     const notices: string[] = [];
+    if (session.role === "child") notices.push("Output unavailable");
     if (this.pauseGap) notices.push("Paused output evicted");
     if (this.readError === "oversized") notices.push("Snapshot too large");
     if (
@@ -213,7 +248,7 @@ export class TerminalPeek {
         (this.readError !== undefined || session.telemetry !== "fresh"))
     )
       notices.push("Coverage gap");
-    if (visible.length === 0) {
+    if (visible.length === 0 && session.role === "parent") {
       notices.push(
         pausedAt === 0
           ? "No output at pause"
@@ -227,7 +262,7 @@ export class TerminalPeek {
       );
     }
     if (this.snapshot?.truncated || visible.length > Math.min(PREVIEW_LINE_LIMIT, budget - 1))
-      notices.push("Output truncated");
+      notices.push(session.role === "child" ? "History truncated" : "Output truncated");
     const header = [status, ...notices].join(" | ");
     const limit = Math.min(PREVIEW_LINE_LIMIT, budget - 1);
     return [header, ...(limit > 0 ? visible.slice(-limit).map((event) => event.line) : [])];

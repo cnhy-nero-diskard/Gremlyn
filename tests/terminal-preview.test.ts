@@ -21,6 +21,7 @@ const parent: TerminalSession = {
   attemptId: 2,
   invocationOrdinal: 3,
   sessionId: "ses_parent",
+  role: "parent",
   agent: null,
   model: null,
   state: "running",

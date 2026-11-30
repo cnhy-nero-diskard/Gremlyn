@@ -13,6 +13,6 @@
 
 ## 3. Live children and presentation compatibility
 
-- [ ] 3.1 Project the existing live child observations under their verified invocation, and verify concurrent children, unavailable or stale observations, and strict session separation during cancel, retry and restart.
-- [ ] 3.2 Show only independently attributable child output when available, and verify the unavailable message and safe lifecycle preview for a real child without a transcript source.
-- [ ] 3.3 Update terminal help with controls and telemetry limitations, and verify interactive Windows CMD and PowerShell, narrow or resized windows, no-color, redirected output and CI modes using the existing terminal test seams and a documented Windows smoke check.
+- [x] 3.1 Project the existing live child observations under their verified invocation, and verify concurrent children, unavailable or stale observations, and strict session separation during cancel, retry and restart.
+- [x] 3.2 Show only independently attributable child output when available, and verify the unavailable message and safe lifecycle preview for a real child without a transcript source.
+- [x] 3.3 Update terminal help with controls and telemetry limitations, and verify interactive Windows CMD and PowerShell, narrow or resized windows, no-color, redirected output and CI modes using the existing terminal test seams and a documented Windows smoke check.
