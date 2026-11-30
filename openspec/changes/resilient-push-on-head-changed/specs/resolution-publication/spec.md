@@ -53,7 +53,12 @@ Commit author name and email SHALL come from explicit configuration independentl
 
 ### Requirement: Resilient push on moved head
 
-The system SHALL attempt recovery when the pull request head moved or the push was rejected as non-fast-forward. Recovery SHALL fetch the current remote head, merge it into the workspace, re-run workspace inspection and all configured validation commands, and retry the push. The loop SHALL be bounded to 3 push attempts total (the initial push plus 2 retries). Cancellation SHALL be observed before each merge, each re-validation, and each retry push, and a cancel SHALL remain distinguishable from a publication block.
+The system SHALL attempt bounded recovery when the pull request head moves or a
+push is rejected as non-fast-forward. Recovery SHALL fetch and merge the remote
+head, re-inspect the workspace, re-run configured validation, and retry the push.
+The loop SHALL allow at most 3 push attempts total. Cancellation SHALL be checked
+before recovery operations and SHALL remain distinguishable from publication
+failure.
 
 #### Scenario: Clean merge recovers without the agent
 

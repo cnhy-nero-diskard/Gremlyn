@@ -7,7 +7,7 @@ own report. A successful agent exit SHALL NOT by itself authorize publication.
 
 #### Scenario: Agent reports success but changed nothing
 
-- **WHEN** the agent exits successfully, workspace and PR checks and configured validation pass, the workspace has no modifications, and there is no eligible retained commit
+- **WHEN** the agent exits successfully, workspace and PR checks and configured validation pass, the workspace has no modifications, there is no eligible retained commit, and local HEAD and the inspected workspace snapshot still match the prepared state
 - **THEN** nothing is committed or pushed, and the outcome records that no changes
   were made
 
@@ -25,7 +25,8 @@ nothing SHALL be committed or pushed.
 - The workspace contains modifications or holds an eligible retained commit to publish.
 - Workspace inspection found no inconsistent state.
 - All configured validation commands succeeded.
-- The target branch is verified at the remote head observed during workspace preparation, subject to verified recovery of a retained commit already at that ref.
+- Local HEAD is the exact prepared local SHA (the prepared baseline or eligible retained candidate), and the index/worktree snapshot used by inspection is unchanged at the publication decision. The only permitted HEAD transition is a recorded resilient-push merge/recovery transition followed by fresh inspection and validation; an unexplained agent, reset, validation, or candidate-replacement transition fails closed.
+- The authoritative remote ref still matches the remote head observed during preparation, or a retained commit is verified as already present, or the moved head has been reconciled by the bounded resilient-push loop. A retained SHA used through recovery remains in the resulting history.
 - The pull request is still open and names the expected head branch.
 
 #### Scenario: Any precondition failure blocks publication
@@ -34,16 +35,32 @@ nothing SHALL be committed or pushed.
 - **THEN** no commit is pushed and the recorded outcome names the precondition that
   failed
 
+#### Scenario: A clean tree has unexplained local HEAD movement
+
+- **WHEN** the agent or a validation command creates, resets, or replaces local HEAD after preparation, even if the worktree is clean and the remote is unchanged
+- **THEN** the attempt fails closed with a provenance reason and is not classified as `no-changes` or published
+
+#### Scenario: Validation changes the inspected workspace snapshot
+
+- **WHEN** validation changes the index or worktree after independent inspection and no supported recovery transition accounts for the change
+- **THEN** the inspection is stale, publication and `no-changes` classification are refused, and the attempt records the provenance failure
+
 ### Requirement: Commit and push policy
 
 When publication proceeds for new edits, the system SHALL create a commit in the
 workspace with a deterministic, attributable message that references the
 originating review comment and SHALL push it to the existing pull request head
 branch. When a clean retry publishes a retained commit, the system SHALL reuse
-that commit. The resulting commit identifier SHALL be recorded.
+that exact commit. A moved remote SHALL use the bounded resilient-push loop: fetch
+and merge the remote head into the workspace, re-inspect and re-run validation,
+then retry the push within the configured bound. A retained commit SHALL remain
+an ancestor of any resulting recovery tip; recovery merges and conflict-resolution
+commits are recorded as transitions and SHALL NOT rewrite existing history.
+The resulting commit identifier SHALL be recorded.
 
-The system SHALL NOT force-push, SHALL NOT rewrite existing history, SHALL NOT
-create or delete branches, and SHALL NOT merge the pull request.
+The system SHALL NOT force-push, rebase, or rewrite existing history, SHALL NOT
+create or delete branches, and SHALL NOT merge the pull request. A local merge
+used only to integrate the moved remote head is permitted.
 
 Commit author name and email SHALL come from explicit configuration independently
 of both the dedicated GitHub API identity and the Git transport credentials used
@@ -65,9 +82,18 @@ human whose email is verified by GitHub.
 
 #### Scenario: Push rejected
 
-- **WHEN** the push is rejected by the remote
-- **THEN** the attempt fails with a reason identifying the rejection, no history is
-  rewritten, and no force-push is attempted
+- **WHEN** a push is rejected as non-fast-forward
+- **THEN** the attempt enters the bounded resilient-push loop and fails with a reason identifying the rejection only if recovery exhausts its bound; no history is rewritten and no force-push is attempted
+
+#### Scenario: Push rejected for another reason
+
+- **WHEN** a push is rejected for a reason other than a recoverable non-fast-forward
+- **THEN** the attempt fails with a reason identifying the rejection, no history is rewritten, and no force-push is attempted
+
+#### Scenario: Retained retry recovers a moved remote
+
+- **WHEN** a retry starts from an eligible retained SHA and the authoritative remote head moves after preparation
+- **THEN** the bounded resilient-push loop merges the remote head, re-inspects and revalidates, and publishes only if the retained SHA remains in the resulting history; otherwise the attempt fails with the retained commit preserved and no force-push
 
 #### Scenario: Pull request is never merged
 
@@ -125,7 +151,8 @@ A retry SHALL publish only retained work backed by its own job's prior-attempt
 record and the current inspection and validation results. It SHALL durably
 record the source attempt, commit and publication result. The console and PR
 reply SHALL distinguish a verified recovery push, an eligible commit already
-present at the remote ref, and a failed or unconfirmed publication.
+present in the authoritative remote history, and a failed or unconfirmed
+publication.
 
 #### Scenario: Recovery publishes a retained commit
 
@@ -146,6 +173,11 @@ present at the remote ref, and a failed or unconfirmed publication.
 
 - **WHEN** the recovery push fails or the remote result cannot be verified
 - **THEN** the attempt records the failure and available publication evidence without claiming verified success, and retains the commit for inspection
+
+#### Scenario: Reclamation cannot remove an unpublished retained commit
+
+- **WHEN** a terminal attempt has an eligible retained commit whose publication is failed or unconfirmed and the workspace otherwise meets age and cleanliness criteria
+- **THEN** automatic reclamation retains the workspace and records the protection reason until publication is verified or the operator explicitly disposes of the retained work
 
 #### Scenario: Published recovery cannot be reported
 

@@ -2,16 +2,21 @@
 
 ### Requirement: A validated no-op has a neutral outcome
 
-The system SHALL finish with `no-changes` when the agent completes normally,
-the workspace is safe and clean, configured validation succeeds, applicable PR
-and head checks pass, and the attempt has no publication to report. It SHALL
-evaluate failures and cancellation before selecting the neutral outcome. It
-SHALL finish a no-op without creating a commit or pushing.
+The system SHALL record `no-changes` only after normal agent completion, safe and
+clean workspace inspection, successful validation and applicable PR/head checks,
+intact prepared-HEAD and inspected-snapshot provenance, and no eligible retained
+commit or other publication. It SHALL evaluate failures and cancellation first,
+SHALL NOT infer a no-op from cleanliness alone, and SHALL create no commit or push.
 
 #### Scenario: Clean investigation passes validation
 
 - **WHEN** the agent completes an investigation with no edits, the worktree and PR checks pass, and all configured validation passes
 - **THEN** the attempt records **No changes** with no commit or push
+
+#### Scenario: A clean tree has unexpected local HEAD movement
+
+- **WHEN** the worktree is clean but local HEAD differs from the prepared SHA without an explicitly supported and validated transition
+- **THEN** the attempt fails with a provenance reason instead of recording **No changes**
 
 #### Scenario: A clean run fails validation or a safety check
 

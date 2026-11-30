@@ -19,6 +19,7 @@ A successful investigation can leave a clean worktree after the agent completes 
 
 - `job-orchestration` adds a terminal status with durable attempt and timeline records.
 - `resolution-publication` defines eligibility and completion reporting for a clean run.
+- `workspace-isolation` keeps no-changes terminal rows reclaimable only when no eligible unpublished or unconfirmed retained commit is protected by the prerequisite change.
 - `operator-console` adds the neutral outcome to recent completions and job detail.
 - `terminal-operator-experience` displays and counts neutral completions and makes them silent.
 
