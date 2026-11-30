@@ -15,9 +15,9 @@ import type { AgentExecutor, AgentResult, AgentRunOptions } from "../types.js";
  * to the process cwd and reasoning variants into the model id (`#variant`).
  * The CLI and paths were checked locally on 2.0.16; transcript export moved
  * to `opencode session export`.
- * @pin-sync 1.18.32 -> 2.0.16 on 2026-09-25; surface verified via opencode run --help, opencode debug paths, opencode session export --help.
+ * @pin-sync 2.0.16 -> 2.2.7 on 2026-11-13; surface verified via opencode run --help, opencode debug paths, opencode session export --help.
  */
-export const EXPECTED_OPENCODE_VERSION = "2.0.16";
+export const EXPECTED_OPENCODE_VERSION = "2.2.7";
 
 const OPENCODE_SERVICE_STARTUP_TIMEOUT_MS = 15_000;
 

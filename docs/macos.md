@@ -8,6 +8,19 @@ After changing Node versions, reinstall dependencies under the selected Node
 with `npm ci`; the native SQLite binding must match that runtime. The launcher
 checks that SQLite loads before starting.
 
+For Java/Gradle validation, the launcher preserves an explicit `JAVA_HOME`,
+otherwise tries macOS's registered JDK and then Android Studio's bundled runtime
+at `/Applications/Android Studio.app/Contents/jbr/Contents/Home`. It adds that
+runtime's `bin` directory to `PATH` for validation and agent processes. For an
+existing OpenCode background service, save the Java path in its settings and
+restart it so its shell tools can also find the runtime (substitute your own
+JDK path if needed):
+
+```sh
+opencode service set env JAVA_HOME "/Applications/Android Studio.app/Contents/jbr/Contents/Home"
+opencode service restart
+```
+
 Copy `config.example.yaml` to `gremlyn.macos.yaml` (ignored by Git), then:
 
 - Remove agent definitions you do not use. Startup verifies every configured

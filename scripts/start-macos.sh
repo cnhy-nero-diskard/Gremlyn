@@ -26,6 +26,21 @@ if ! supported_node "$(command -v node || true)"; then
   exit 1
 fi
 
+# macOS's /usr/bin/java is a placeholder when no JDK is registered. Android
+# Studio's bundled runtime is usable even when java_home cannot discover it.
+if [[ -z "${JAVA_HOME:-}" ]]; then
+  detected_java_home="$(/usr/libexec/java_home 2>/dev/null || true)"
+  if [[ -n "$detected_java_home" && -x "$detected_java_home/bin/java" ]]; then
+    export JAVA_HOME="$detected_java_home"
+  elif [[ -x "/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/java" ]]; then
+    export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
+  fi
+fi
+if [[ -n "${JAVA_HOME:-}" && -x "$JAVA_HOME/bin/java" ]]; then
+  # Agent processes retain PATH even when their environment omits JAVA_HOME.
+  export PATH="$JAVA_HOME/bin:$PATH"
+fi
+
 config="${GREMLYN_CONFIG:-gremlyn.macos.yaml}"
 if [[ ! -f "$config" ]]; then
   echo "Missing config: $config. See docs/macos.md to create a Mac configuration." >&2
