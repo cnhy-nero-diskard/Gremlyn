@@ -23,6 +23,16 @@ the SHA of the tree inspected and validated. Evidence for a retained ancestor
 SHALL NOT substitute for evidence about the intended tip or validation of the
 current tree.
 
+Publication admission and preservation SHALL be separate decisions. Only a tip
+whose provenance is established may be admitted for retry publication. However,
+an unresolved transition intent, an unverified or unexplained local commit, or
+any recorded unpublished tip SHALL remain protected even when it is ineligible
+for publication. Workspace refresh, reuse, or reset SHALL NOT make such a tip
+unreachable or overwrite it; the system SHALL retain a durable reference or
+quarantine the workspace until the tip is proven safe or explicitly disposed of
+through an audited operation. If provenance or reachability cannot be
+established, the system SHALL fail closed and preserve the workspace.
+
 #### Scenario: Fresh workspace
 
 - **WHEN** no workspace exists for the pull request
@@ -38,6 +48,11 @@ current tree.
 
 - **WHEN** an isolated workspace is clean at the exact latest local tip recorded in the same job's retained-work lineage, and the remote is at a recorded baseline or its history contains a recorded lineage SHA
 - **THEN** the retry prepares at that exact tip and carries the full lineage and current remote SHA into publication without pushing or treating historical ancestry as proof of current validation during preparation
+
+#### Scenario: Clean workspace with unresolved local work is not refreshed
+
+- **WHEN** a clean workspace contains an unverified, unexplained, or recorded unpublished tip and the remote has moved ahead
+- **THEN** preparation preserves the tip in a durable reference or quarantined workspace and fails closed without refreshing, reusing, or overwriting the workspace
 
 #### Scenario: Remote changed before retry preparation
 
@@ -129,18 +144,23 @@ all of the following hold:
 - no job for that repository and pull request is in a non-terminal status;
 - it contains no uncommitted or untracked changes;
 - it has been inactive for at least a configured minimum age; and
-- no eligible retained-work lineage tip or source commit for that repository
-  and pull request has unverified publication evidence.
+- no unresolved transition intent, unverified or unexplained local commit, or
+  recorded unpublished tip for that repository and pull request remains; and
+- provenance and reachability of local commits and recorded tips are established
+  well enough to determine that no protected work would be lost.
 
-An eligible retained-work lineage with a failed or unconfirmed latest tip SHALL
-keep its workspace, including an independent fallback clone, until publication
-of the latest tip is verified or the operator explicitly disposes of that
-retained work through an audited operation. This protection includes the
-original retained SHA and every newer unpublished recovery tip. Terminal
+Every recorded unpublished tip, unresolved transition intent, and unverified or
+unexplained local commit SHALL be protected from automatic reclamation,
+regardless of whether it is eligible for retry publication or reachable from
+the checked-out branch. Protection includes an independent fallback clone and
+requires durable references or an equivalent quarantined copy so garbage
+collection or later workspace reuse cannot discard the only copy. Terminal
 status, including `no-changes`, and workspace age SHALL NOT override this
-protection. If the system cannot determine whether publication is verified, it
-SHALL retain the workspace. After verification or explicit disposal, the
-ordinary reclamation criteria apply.
+protection. If provenance, reachability, or publication status cannot be
+established, the system SHALL refuse reclamation and retain the workspace. An
+operator may remove protected work only through an explicitly audited disposal
+operation. After every protected tip is verified published or explicitly
+disposed of, the ordinary reclamation criteria apply.
 
 Reclamation SHALL succeed whether the workspace is a linked worktree or an
 independent clone created by the fallback path, and SHALL leave the source
@@ -150,12 +170,12 @@ Each reclamation and each refusal SHALL be recorded with its target and reason.
 
 #### Scenario: Workspace for a finished pull request is reclaimed
 
-- **WHEN** a workspace's pull request has no non-terminal job, the workspace is clean, and it has been inactive beyond the configured minimum age with no protected retained-work lineage
+- **WHEN** a workspace's pull request has no non-terminal job, the workspace is clean, and it has been inactive beyond the configured minimum age with no unresolved intent, unverified or unexplained local commit, or unpublished tip
 - **THEN** the workspace is removed, the source repository's worktree registry is left consistent, and the reclamation is recorded
 
 #### Scenario: Standalone fallback clone is reclaimed
 
-- **WHEN** an eligible workspace is an independent clone rather than a linked worktree and has no protected retained-work lineage
+- **WHEN** an eligible workspace is an independent clone rather than a linked worktree and has no unresolved intent, unverified or unexplained local commit, or recorded unpublished tip
 - **THEN** it is reclaimed and the reclamation is recorded
 
 #### Scenario: Active work is never reclaimed
@@ -168,17 +188,22 @@ Each reclamation and each refusal SHALL be recorded with its target and reason.
 - **WHEN** an otherwise eligible workspace has been inactive for less than the configured minimum age
 - **THEN** it is retained
 
-#### Scenario: Old clean workspace with an unpublished recovery lineage is retained
+#### Scenario: Old clean workspace with unverified or unexplained work is retained
 
-- **WHEN** a terminal job has an eligible retained lineage with an unpublished original SHA or newer recovery tip and its clean workspace is older than the configured minimum age
-- **THEN** reclamation retains the workspace and all lineage tips and records the retained-publication reason
+- **WHEN** a terminal job has an unresolved transition intent, an unverified or unexplained local commit, or any recorded unpublished tip and its clean workspace is older than the configured minimum age
+- **THEN** reclamation retains the workspace and all protected tips, even if they are not eligible for retry publication or are not reachable from the checked-out branch, and records the protection reason
 
-#### Scenario: Fallback clone with an unpublished recovery lineage is retained
+#### Scenario: Ambiguous clean restart in a standalone clone is retained
 
-- **WHEN** an otherwise reclaimable independent fallback clone contains an eligible retained lineage with an unpublished original SHA or newer recovery tip
-- **THEN** reclamation retains the clone and its local lineage tips
+- **WHEN** a process restarts in an independent clone after a transition intent but cannot uniquely match the clean local tip M to that intent, and the workspace later exceeds the reclamation age
+- **THEN** M remains ineligible for publication, but a durable reference or quarantined workspace preserves it and reclamation refuses to remove the clone until the intent is resolved or audited disposal is recorded
+
+#### Scenario: Intended tip is no longer reachable from the checked-out branch
+
+- **WHEN** unexplained HEAD drift leaves a recorded intended tip unreachable from the checked-out branch
+- **THEN** the tip remains protected by a durable reference or quarantined copy, and neither workspace refresh/reuse nor age-based reclamation may discard it until it is verified published or explicitly disposed of
 
 #### Scenario: Verified latest retained tip allows ordinary reclamation
 
-- **WHEN** publication of the latest intended tip in the retained lineage is verified and the workspace has no active job, is clean, and is older than the configured minimum age
+- **WHEN** publication of the latest intended tip in the retained lineage is verified, no other protected tip or unresolved intent remains, and the workspace has no active job, is clean, and is older than the configured minimum age
 - **THEN** the workspace is eligible for ordinary reclamation and the outcome is recorded

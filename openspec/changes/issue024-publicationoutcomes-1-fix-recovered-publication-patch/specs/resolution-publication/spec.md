@@ -23,14 +23,18 @@ hold. A failed pre-commit check SHALL prevent a new commit and push. A failed
 post-commit check SHALL prevent the push and retain the already-created local
 commit for inspection.
 
-The following preconditions apply to the corresponding commit, push, or no-push
-completion boundary:
+The following preconditions apply at the corresponding commit, push, or no-push
+completion boundary. A new orchestrator-owned commit requires publishable
+workspace modifications; that requirement is evaluated before commit creation,
+not after it. A clean workspace after commit creation does not invalidate a
+pushable intended commit.
 
 - The agent exited successfully.
-- For a push, the workspace contains modifications or holds the exact latest
-  eligible retained-work lineage tip to publish. Remote ancestry of an older
-  retained SHA alone does not satisfy this condition or prove that its changes
-  remain in the current tree.
+- Before creating a new ordinary commit, the workspace contains modifications.
+  A retained or recovery tip may instead be published without new workspace
+  modifications only when it is the exact latest admitted tip in its durable
+  lineage. Remote ancestry of an older retained SHA alone does not satisfy this
+  condition or prove that its changes remain in the current tree.
 - Workspace inspection found no inconsistent state.
 - All configured validation commands succeeded.
 - Before an orchestrator-owned commit, local HEAD is the exact prepared local
@@ -38,8 +42,14 @@ completion boundary:
   index/worktree snapshot used by inspection is unchanged. An ordinary commit
   may move HEAD only after these checks pass; the orchestrator durably records
   its exact intended SHA and provenance before push.
-- At the push boundary, local HEAD is still that exact recorded intended SHA and
-  the push targets that SHA. A recovery transition is durably linked to its
+- A push requires a durable, validated, orchestrator-owned intended SHA: either
+  a newly created ordinary commit or an admitted retained/recovery tip. At the
+  push boundary, local HEAD is still that exact recorded intended SHA and the
+  push targets that SHA. The intended commit's tree SHALL equal the exact tree
+  covered by inspection and validation. If commit creation (including a Git
+  hook) changes the committed tree, the system SHALL refuse the push and retain
+  the commit for inspection unless that committed tree is freshly inspected and
+  validated before publication. A recovery transition is durably linked to its
   source tip and remote SHA, then freshly inspected and validated before it may
   be pushed. An unexplained agent, reset, validation, or candidate-replacement
   transition fails closed.
@@ -79,12 +89,21 @@ bounded reconciliation or clean no-op refresh path resolves them.
 - **WHEN** validation changes the index or worktree after independent inspection and no supported recovery transition accounts for the change
 - **THEN** the inspection is stale, publication and `no-changes` classification are refused, and the attempt records the provenance failure
 
-#### Scenario: Ordinary new edits use a recorded intended SHA
+#### Scenario: Ordinary commit is pushed from a clean post-commit workspace
 
 - **WHEN** an ordinary attempt has new edits and all pre-commit checks pass
-- **THEN** the orchestrator creates and records the intended commit SHA, rechecks
-  PR state, remote state, and cancellation, verifies HEAD still equals that SHA,
-  and pushes exactly that SHA
+- **THEN** the orchestrator creates and records the intended commit SHA and its
+  validated tree, rechecks PR state, remote state, and cancellation, verifies
+  HEAD and the commit tree still equal those recorded facts, and pushes exactly
+  that SHA even though the workspace is clean after commit
+
+#### Scenario: Commit hook changes the validated tree
+
+- **WHEN** a commit hook changes staged content so the created commit's tree
+  differs from the tree covered by inspection and validation
+- **THEN** the system does not push that commit, retains it for inspection, and
+  records the tree mismatch unless it freshly inspects and validates the
+  committed tree before a later push
 
 #### Scenario: HEAD drifts after the orchestrator commit
 
@@ -135,9 +154,10 @@ human whose email is verified by GitHub.
 
 #### Scenario: Successful publication
 
-- **WHEN** all publication preconditions hold and the workspace contains new edits
-- **THEN** a commit is created and pushed to the pull request head branch and its
-  identifier is recorded on the attempt
+- **WHEN** all publication preconditions hold and there is a validated intended
+  commit to publish, whether newly created or admitted retained work
+- **THEN** that exact intended commit is pushed to the pull request head branch
+  and its identifier is recorded on the attempt
 
 #### Scenario: An older retained SHA is present while fresh edits remain
 

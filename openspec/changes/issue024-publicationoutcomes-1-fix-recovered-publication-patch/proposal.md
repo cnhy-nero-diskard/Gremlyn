@@ -9,7 +9,7 @@ A retry can push the previous attempt's validated commit during workspace prepar
 - Discover a retained commit with matching prior-attempt evidence during preparation and defer its fast-forward push until the normal publishing stage.
 - Verify the exact prepared local HEAD and inspected index/worktree state before classifying a no-op or publishing; fail closed on unexplained movement.
 - Record the source attempt, the commit, and the verified remote result so a clean retry can count as successful publication. Distinguish a commit already on the remote from one pushed by the current attempt.
-- Protect eligible unpublished or unconfirmed retained commits from automatic workspace reclamation until publication is verified or an operator explicitly disposes of them.
+- Protect all unpublished, unresolved, unverified, or unexplained local commits from workspace refresh/reuse and automatic reclamation until publication is verified or an operator explicitly disposes of them.
 - Preserve actionable Git exit and stderr details in redacted local diagnostics, including on recovery failure.
 - Track GitHub reporting separately from the resolution result and expose both in the console.
 
