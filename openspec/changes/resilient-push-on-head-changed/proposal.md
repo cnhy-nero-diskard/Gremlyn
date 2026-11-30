@@ -27,3 +27,5 @@ Pushes fail whenever the PR head moves between workspace preparation and `git pu
 - `src/agent/prompt.ts`: new conflict-resolution prompt (unmerged files, conflicting hunks, instruction to resolve keeping both intents).
 - `src/orchestrator/failures.ts`, reporting, console/job views: new/updated reason codes and reply text for recovered-vs-exhausted pushes.
 - Tests: `tests/publish-gitops.test.ts`, `tests/validation-publication.test.ts`, orchestrator tests for merge-clean, merge-conflict-agent-fix, and retry-exhaustion paths.
+
+- Apply and archive this change before `issue024-publicationoutcomes-1-fix-recovered-publication-patch`. The latter extends this bounded recovery behavior to retained-publication retries and must preserve it in its replacement publication and workspace-isolation requirements.
