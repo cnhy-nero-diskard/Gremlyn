@@ -2,8 +2,8 @@
 
 ## 1. Primary sessions and workflow stage
 
-- [ ] 1.1 Extend the terminal projection with bounded active-attempt queries and verified primary session data, and verify two concurrent jobs, attempt attribution, timing, runtime-reported model and explicit unknown identity.
-- [ ] 1.2 Render the recorded lifecycle stage, separate observed activity, and elapsed fallback within the existing row budget. Verify stage evidence, overflow, staleness, and reconnect or retry behavior in projection and renderer tests.
+- [x] 1.1 Extend the terminal projection with bounded active-attempt queries and verified primary session data, and verify two concurrent jobs, attempt attribution, timing, runtime-reported model and explicit unknown identity.
+- [x] 1.2 Render the recorded lifecycle stage, separate observed activity, and elapsed fallback within the existing row budget. Verify stage evidence, overflow, staleness, and reconnect or retry behavior in projection and renderer tests.
 
 ## 2. Selectable output peek
 

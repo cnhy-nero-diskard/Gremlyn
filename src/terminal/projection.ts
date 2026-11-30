@@ -1,15 +1,24 @@
 import type Database from "better-sqlite3";
+import { createHash } from "node:crypto";
 import { createRedactor, type Redactor } from "../log/redact.js";
+import { redactCredentials } from "../agent/activity.js";
+import {
+  isDelegationNodeStale,
+  projectDelegationState,
+  readDelegationSession,
+  type DelegationInvocationCoverage,
+  type DelegationObservationNode,
+  type DelegationProjectedState,
+} from "../store/delegation-observations.js";
+import type { OpenCodeInvocationRow } from "../store/jobs.js";
 
 /**
  * Safe read-only terminal projections (design D3, task 3.1).
  *
  * The terminal surface must be useful without a browser while never becoming a
  * second write path or a way to smuggle untrusted text onto the operator's
- * console. This module narrows SQLite to a whitelist of operational columns —
- * repository counts/owner/name/enabled and job status/PR plus the latest
- * attempt's `started_at`/`outcome` and the job's `created_at`/`finished_at` —
- * and never selects instruction text, prompts, review context or profile JSON.
+ * console. This module narrows SQLite to operational columns and verified
+ * observational evidence without selecting prompts, review context or profiles.
  *
  * Every dynamic string is redacted against the configured secrets and then
  * sanitized (control/ANSI/OSC stripped, ASCII fallback) before it leaves this
@@ -43,6 +52,27 @@ export interface TerminalJobRow {
   outcome: string | null;
   /** Which lane the row was drawn from. */
   lane: TerminalLane;
+  attempt?: number;
+  stageStep?: number;
+  primary?: TerminalSession;
+  delegation?: "available" | "limited" | "unavailable";
+}
+
+export interface TerminalSession {
+  key: string;
+  reference: string;
+  attemptId: number;
+  invocationOrdinal: number | null;
+  sessionId: string | null;
+  agent: string | null;
+  model: string | null;
+  state: DelegationProjectedState | "queued";
+  elapsedSec: number | null;
+  activityAgeSec: number | null;
+  activityLabel: string | null;
+  observationAgeSec: number | null;
+  telemetry: "fresh" | "stale" | "unavailable";
+  cancellationRequested: boolean;
 }
 
 /** A complete, bounded, observational terminal snapshot. */
@@ -104,6 +134,14 @@ export interface TerminalSnapshotOptions {
   rowLimit?: number;
   /** Runtime configuration ids; omit only when projecting the entire durable registry. */
   configuredRepositoryIds?: readonly number[];
+  activity?: ReadonlyMap<number, TerminalActivity>;
+}
+
+export interface TerminalActivity {
+  sessionId: string;
+  invocationOrdinal: number;
+  at: string;
+  label: string;
 }
 
 /** Default bound applied to a single projected label. */
@@ -114,7 +152,8 @@ export const DEFAULT_TERMINAL_ROW_LIMIT = 8;
 export const MAX_TERMINAL_ROW_LIMIT = 500;
 
 /** Active lifecycle stages, ordered only as a set for counting and lane selection. */
-const ACTIVE_STATUS_SQL = "('preparing', 'running', 'validating', 'publishing', 'reporting')";
+const WORKFLOW_STAGES = ["preparing", "running", "validating", "publishing", "reporting"];
+const ACTIVE_STATUS_SQL = `('${WORKFLOW_STAGES.join("', '")}')`;
 /** Terminal lifecycle stages. */
 const TERMINAL_STATUS_SQL = "('succeeded', 'failed', 'cancelled', 'interrupted')";
 
@@ -260,6 +299,8 @@ interface JobLaneRow {
   attempt_started_at: string | null;
   attempt_outcome: string | null;
   queued_at: string | null;
+  current_attempt?: number;
+  current_attempt_id?: number | null;
 }
 
 /**
@@ -277,12 +318,13 @@ function readLane(
   return db
     .prepare(
       `WITH lane AS (
-         SELECT id, repo_id, pr_number, status, created_at, finished_at FROM jobs
+         SELECT id, repo_id, pr_number, status, created_at, finished_at, current_attempt FROM jobs
          WHERE ${whereClause}
          ORDER BY jobs.id ${orderDirection} LIMIT ?
        )
        SELECT lane.id, lane.pr_number, lane.status AS stage,
-              lane.created_at, lane.finished_at,
+              lane.created_at, lane.finished_at, lane.current_attempt,
+              (SELECT id FROM attempts WHERE job_id = lane.id AND attempt_number = lane.current_attempt) AS current_attempt_id,
               repositories.owner, repositories.name,
               attempt.started_at AS attempt_started_at,
               attempt.outcome AS attempt_outcome,
@@ -295,6 +337,159 @@ function readLane(
        ORDER BY lane.id ${orderDirection}`,
     )
     .all(limit) as JobLaneRow[];
+}
+
+type InvocationEvidence = Pick<
+  OpenCodeInvocationRow,
+  | "invocation_ordinal"
+  | "status"
+  | "parent_session_id"
+  | "actual_primary_agent"
+  | "actual_model"
+  | "launched_at"
+  | "settled_at"
+>;
+
+function ageSeconds(timestamp: string | null | undefined, nowMs: number): number | null {
+  const at = parseTimestamp(timestamp);
+  return at === null || !Number.isFinite(nowMs) || at > nowMs
+    ? null
+    : Math.floor((nowMs - at) / 1000);
+}
+
+function recordedStageStep(
+  db: Database.Database,
+  job: TerminalJobRow,
+  attemptId: number,
+): number | undefined {
+  const events = db
+    .prepare(
+      "SELECT status, attempt_id FROM status_events WHERE job_id = ? ORDER BY id DESC LIMIT ?",
+    )
+    .all(job.id, WORKFLOW_STAGES.length + 1) as { status: string; attempt_id: number | null }[];
+  const stages = events
+    .filter((event) => event.attempt_id === attemptId)
+    .map((event) => event.status)
+    .reverse();
+  const step = stages.length;
+  return step > 0 &&
+    stages[step - 1] === job.stage &&
+    stages.every((stage, index) => stage === WORKFLOW_STAGES[index])
+    ? step
+    : undefined;
+}
+
+function projectPrimarySession(
+  db: Database.Database,
+  job: TerminalJobRow,
+  row: JobLaneRow,
+  redact: Redactor,
+  now: number,
+  activity: ReadonlyMap<number, TerminalActivity> | undefined,
+): void {
+  job.delegation = "unavailable";
+  const attemptId = row.current_attempt_id;
+  if (attemptId == null || !row.current_attempt) return;
+  job.attempt = row.current_attempt;
+  const invocation = db
+    .prepare(
+      `SELECT invocation_ordinal, status, parent_session_id, actual_primary_agent,
+              actual_model, launched_at, settled_at
+       FROM opencode_invocations WHERE attempt_id = ?
+       ORDER BY invocation_ordinal DESC LIMIT 1`,
+    )
+    .get(attemptId) as InvocationEvidence | undefined;
+  const ordinal = invocation?.invocation_ordinal ?? null;
+  const step =
+    ordinal === null || ordinal === 1 ? recordedStageStep(db, job, attemptId) : undefined;
+  if (step !== undefined) job.stageStep = step;
+  let root: DelegationObservationNode | null = null;
+  let coverage: DelegationInvocationCoverage | null = null;
+  if (ordinal !== null && invocation?.parent_session_id) {
+    try {
+      const observed = readDelegationSession(db, attemptId, ordinal, invocation.parent_session_id);
+      const { node } = observed;
+      if (
+        node !== null &&
+        node.rootSessionId === node.sessionId &&
+        node.parentSessionId === null &&
+        node.depth === 0 &&
+        (node.sourceKind === "session-poll" || node.sourceKind === "event-stream")
+      ) {
+        root = node;
+        coverage = observed.coverage;
+      }
+    } catch {
+      // A telemetry lookup failure leaves the recorded job stage visible.
+    }
+  }
+
+  const sessionId = root?.sessionId ?? null;
+  const key = createHash("sha256")
+    .update(JSON.stringify([job.id, attemptId, ordinal, sessionId]))
+    .digest("hex");
+  const observationAgeSec = ageSeconds(root?.lastObservedAt, now);
+  const stale = root !== null && observationAgeSec !== null && isDelegationNodeStale(root, { now });
+  const connected = coverage?.transportState === "ok" || coverage?.transportState === "degraded";
+  const telemetry =
+    root?.presence !== "observed" || !connected || observationAgeSec === null
+      ? "unavailable"
+      : stale
+        ? "stale"
+        : "fresh";
+  const observedState = root === null ? "unknown" : projectDelegationState(root, { now });
+  const terminal =
+    observedState === "succeeded" || observedState === "failed" || observedState === "interrupted";
+  const active = job.stage === "running" && invocation?.status === "launched";
+  const state =
+    terminal || (active && telemetry === "fresh")
+      ? observedState
+      : job.stage === "running" && invocation?.status === "journaled"
+        ? "queued"
+        : "unknown";
+  const ended = invocation?.settled_at ?? (terminal ? root?.sourceUpdatedAt : null);
+  const elapsedSec =
+    ended != null
+      ? ageSeconds(root?.sourceCreatedAt ?? invocation?.launched_at, parseTimestamp(ended) ?? NaN)
+      : active && !terminal
+        ? ageSeconds(root?.sourceCreatedAt ?? invocation?.launched_at, now)
+        : null;
+  const label = (value: string | null | undefined): string | null =>
+    value == null ? null : sanitizeTerminalText(redactCredentials(redact(value))) || null;
+  const latest = activity?.get(attemptId);
+  const streamAt =
+    sessionId !== null && latest?.sessionId === sessionId && latest.invocationOrdinal === ordinal
+      ? ageSeconds(latest.at, now)
+      : null;
+  const sourceAge = ageSeconds(root?.sourceUpdatedAt, now);
+  job.primary = {
+    key,
+    reference:
+      sessionId !== null ? key.slice(0, 10) : ordinal === null ? "unknown" : `inv ${ordinal}`,
+    attemptId,
+    invocationOrdinal: ordinal,
+    sessionId,
+    agent: root === null ? null : label(root.agent ?? invocation?.actual_primary_agent),
+    model: root === null ? null : label(root.model ?? invocation?.actual_model),
+    state,
+    elapsedSec,
+    activityAgeSec: streamAt === null ? sourceAge : Math.min(streamAt, sourceAge ?? streamAt),
+    activityLabel:
+      streamAt !== null && streamAt <= (sourceAge ?? streamAt) ? label(latest?.label) : null,
+    observationAgeSec,
+    telemetry,
+    cancellationRequested: root?.cancellationRequested ?? false,
+  };
+  if (telemetry === "fresh" && coverage !== null && active) {
+    job.delegation =
+      coverage.transportState !== "ok" ||
+      coverage.gapCount > 0 ||
+      coverage.truncated ||
+      coverage.nodeLimitReached ||
+      coverage.historyPartial
+        ? "limited"
+        : "available";
+  }
 }
 
 /**
@@ -420,7 +615,7 @@ export function readTerminalSnapshot(
     .get() as { active: number; queued: number; recent: number };
 
   const activeRows = readLane(db, `jobs.status IN ${ACTIVE_STATUS_SQL}`, "DESC", rowLimit);
-  const queuedRows = readLane(db, `jobs.status = 'queued'`, "ASC", rowLimit);
+  const queuedRows = readLane(db, `jobs.status = 'queued'`, "ASC", rowLimit - activeRows.length);
   const latestRow = readLatestCompletion(db);
 
   const tagged = [
@@ -432,9 +627,25 @@ export function readTerminalSnapshot(
     ...(latestRow === null ? [] : [latestRow]),
   ];
   const labels = repositoryLabels(redact, displayed);
-  const rows: TerminalJobRow[] = tagged.map((entry, index) =>
-    toTerminalRow(redact, entry.row, labels[index] ?? "", entry.lane, nowMs),
-  );
+  const rows = tagged.map((entry, index) => {
+    const job = toTerminalRow(redact, entry.row, labels[index] ?? "", entry.lane, nowMs);
+    if (entry.lane === "active")
+      projectPrimarySession(db, job, entry.row, redact, nowMs, options.activity);
+    return job;
+  });
+  const references = new Map<string, TerminalSession[]>();
+  for (const job of rows) {
+    const session = job.primary;
+    if (!session || session.sessionId === null) continue;
+    const group = references.get(session.reference) ?? [];
+    group.push(session);
+    references.set(session.reference, group);
+  }
+  for (const group of references.values()) {
+    if (group.length > 1) {
+      for (const session of group) session.reference = session.key;
+    }
+  }
   const latestCompletion =
     latestRow === null
       ? null

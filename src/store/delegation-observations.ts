@@ -2095,6 +2095,21 @@ export function safeReadDelegationObservations(
   }
 }
 
+/** Read current coverage and one exact node without loading invocation history. */
+export function readDelegationSession(
+  db: Database.Database,
+  attemptId: number,
+  invocationOrdinal: number,
+  sessionId: string,
+): { node: DelegationObservationNode | null; coverage: DelegationInvocationCoverage | null } {
+  const row = readNodeRow(db, attemptId, invocationOrdinal, sessionId);
+  const coverage = readCoverageRow(db, attemptId, invocationOrdinal);
+  return {
+    node: row === undefined ? null : mapNodeRow(row),
+    coverage: coverage === undefined ? null : mapCoverageRow(coverage),
+  };
+}
+
 /** Read a node's bounded transition history in chronological order. */
 export function readDelegationTransitions(
   db: Database.Database,

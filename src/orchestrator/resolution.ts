@@ -74,6 +74,7 @@ import {
   ActivityRecorder,
   writeActivity,
   type ActivityAttribution,
+  type ActivityBlock,
 } from "../agent/activity.js";
 import { buildAgentEnvironment } from "../agent/environment.js";
 import {
@@ -317,6 +318,7 @@ export interface ResolutionOrchestratorOptions {
   concurrency: number;
   commitAuthor: { name: string; email: string };
   operatorActions?: Pick<OperatorActionStore, "record">;
+  observeActivity?: (attemptId: number, block: ActivityBlock) => void;
   /** Provider/executor pairing reference; defaults to the bundled catalog. */
   providerCatalog?: ProviderCatalogSnapshot;
   /**
@@ -2622,7 +2624,12 @@ export class ResolutionOrchestrator {
       const flush = (): void => {
         if (!recorder.hasChanges) return;
         try {
-          writeActivity(this.options.dataDir, attemptId, recorder.snapshot(), this.redact);
+          const activity = recorder.snapshot();
+          writeActivity(this.options.dataDir, attemptId, activity, this.redact);
+          const block = activity.blocks.at(-1);
+          if (block?.sessionId !== undefined && block.role === "parent") {
+            this.options.observeActivity?.(attemptId, block);
+          }
         } catch (error) {
           this.options.logger.warn("activity snapshot failed", {
             jobId,

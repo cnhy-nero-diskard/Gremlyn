@@ -354,6 +354,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       concurrency: config.concurrency,
       commitAuthor: config.commitAuthor,
       operatorActions,
+      observeActivity: (attemptId, block) => presentation.recordActivity(attemptId, block),
     });
     disposeOrchestratorObservation = () => orchestrator.disposeDelegationObservation();
     for (const repository of repositories) orchestrator.registerRepository(repository);

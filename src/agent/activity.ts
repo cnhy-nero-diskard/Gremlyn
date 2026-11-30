@@ -177,6 +177,29 @@ export function redactCredentials(value: string): string {
   return out;
 }
 
+/** Fixed names a terminal preview may show without copying tool payloads. */
+const PREVIEW_TOOLS = new Set([
+  "bash",
+  "read",
+  "write",
+  "edit",
+  "patch",
+  "apply_patch",
+  "glob",
+  "grep",
+  "list",
+  "webfetch",
+  "websearch",
+  "task",
+  "todowrite",
+  "test",
+]);
+
+export function activityToolLabel(text: string): string {
+  const name = text.split(/\s/, 1)[0] ?? "";
+  return PREVIEW_TOOLS.has(name) ? `Tool ${name}` : "Tool action";
+}
+
 /**
  * Accept only a verified session reference: an OpenCode `ses…` id, or a Cline
  * documented `conv_…` task id. Everything else — including credential-shaped

@@ -2,6 +2,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Store } from "../src/store/db.js";
 import {
+  recordDelegationCoverage,
+  recordDelegationObservation,
+} from "../src/store/delegation-observations.js";
+import { snapshotLines } from "../src/terminal/controller.js";
+import {
   DEFAULT_TERMINAL_ROW_LIMIT,
   DEFAULT_TERMINAL_TEXT_LENGTH,
   MAX_TERMINAL_ROW_LIMIT,
@@ -664,6 +669,130 @@ test("a colliding owner/name label stays within the single-label sanitization bo
       /[^\u0020-\u007e]/.test(snapshot.rows.map((row) => row.repository).join("")),
       false,
     );
+  } finally {
+    store.close();
+  }
+});
+
+test("the monitor correlates only current attempts and verified runtime session evidence", () => {
+  const store = new Store({ dataDir: ".", file: ":memory:" });
+  try {
+    const repo = addRepo(store, "acme", "widgets");
+    const otherRepo = addRepo(store, "beta", "gadgets");
+    const job = addJob(store, repo, "running", { pr: 17 });
+    const other = addJob(store, otherRepo, "running", { pr: 28 });
+    const previous = addAttempt(store, job, 1);
+    const current = addAttempt(store, job, 2, { startedAt: iso(NOW - 30_000) });
+    const otherAttempt = addAttempt(store, other, 1, { startedAt: iso(NOW - 15_000) });
+    const setCurrent = store.db.prepare("UPDATE jobs SET current_attempt = ? WHERE id = ?");
+    setCurrent.run(2, job);
+    setCurrent.run(1, other);
+    const launch = store.db.prepare(
+      `INSERT INTO opencode_invocations (attempt_id, invocation_ordinal, status, requested_source,
+       parent_session_id, actual_model, launched_at) VALUES (?, ?, 'launched', 'default', ?, 'unverified', ?)`,
+    );
+    launch.run(previous, 1, "ses_old", iso(NOW - 20_000));
+    launch.run(current, 1, "ses_current", iso(NOW - 20_000));
+    launch.run(otherAttempt, 1, "ses_unverified", iso(NOW - 5_000));
+    const observe = (attemptId: number, sessionId: string, at: string) => {
+      assert.equal(
+        recordDelegationObservation(store.db, {
+          attemptId,
+          invocationOrdinal: 1,
+          sessionId,
+          rootSessionId: sessionId,
+          depth: 0,
+          sourceKind: "session-poll",
+          agent: "observed-agent",
+          model: "runtime/observed-model",
+          observedAt: at,
+          sourceCreatedAt: iso(NOW - 19_000),
+          sourceUpdatedAt: iso(NOW - 12_000),
+          active: true,
+        }).ok,
+        true,
+      );
+    };
+    observe(previous, "ses_old", iso(NOW));
+    observe(current, "ses_current", iso(NOW - 1_000));
+    addStatusEvent(store, job, "preparing", iso(NOW - 30_000), current);
+    addStatusEvent(store, job, "running", iso(NOW - 20_000), current);
+    const activity = new Map([
+      [
+        current,
+        {
+          sessionId: "ses_current",
+          invocationOrdinal: 1,
+          at: iso(NOW - 2_000),
+          label: "Tool test",
+        },
+      ],
+    ]);
+    const read = (now = NOW) => readTerminalSnapshot(store.db, options({ now, activity }));
+
+    const snapshot = read();
+    const primary = rowById(snapshot.rows, job);
+    const unknown = rowById(snapshot.rows, other);
+    assert.equal(primary.attempt, 2);
+    assert.equal(primary.stageStep, 2);
+    assert.equal(primary.elapsedSec, 30);
+    assert.equal(primary.primary?.sessionId, "ses_current");
+    assert.equal(primary.primary?.agent, "observed-agent");
+    assert.equal(primary.primary?.model, "runtime/observed-model");
+    assert.equal(primary.primary?.state, "running");
+    assert.equal(primary.primary?.elapsedSec, 19);
+    assert.equal(primary.primary?.activityAgeSec, 2);
+    assert.equal(primary.primary?.observationAgeSec, 1);
+    assert.equal(unknown.primary?.reference, "inv 1");
+    assert.equal(unknown.primary?.agent, null);
+    assert.equal(unknown.primary?.model, null);
+    assert.equal(unknown.delegation, "unavailable");
+    const rendered = snapshotLines(snapshot, "disabled", 20, 120).join("\n");
+    assert.match(rendered, /widgets PR #17 \| attempt 2 \| running \[2\/5\] \| 30s elapsed/);
+    assert.match(rendered, /Tool test 2s ago \| observed 1s ago/);
+    assert.match(rendered, /gadgets PR #28 \| attempt 1/);
+    assert.match(rendered, /agent unknown \| model unknown/);
+    assert.deepEqual(
+      readTerminalSnapshot(store.db, options({ rowLimit: 1 })).rows.map((row) => row.id),
+      [other],
+    );
+    assert.match(snapshotLines(snapshot, "disabled", 9).join("\n"), /\+1 more/);
+
+    const stale = rowById(read(NOW + 2_001).rows, job).primary;
+    assert.equal(stale?.telemetry, "stale");
+    assert.equal(stale?.state, "unknown");
+    assert.equal(
+      recordDelegationCoverage(store.db, {
+        attemptId: current,
+        invocationOrdinal: 1,
+        transportState: "unavailable",
+        at: iso(NOW + 3_000),
+      }).ok,
+      true,
+    );
+    assert.equal(rowById(read(NOW + 3_000).rows, job).primary?.telemetry, "unavailable");
+    observe(current, "ses_current", iso(NOW + 15_000));
+    assert.equal(
+      recordDelegationCoverage(store.db, {
+        attemptId: current,
+        invocationOrdinal: 1,
+        transportState: "ok",
+        at: iso(NOW + 15_000),
+      }).ok,
+      true,
+    );
+    const resumed = read(NOW + 15_000);
+    assert.equal(rowById(resumed.rows, job).primary?.key, primary.primary?.key);
+    assert.match(snapshotLines(resumed, "disabled", 20, 120).join("\n"), /no recent activity/);
+
+    addStatusEvent(store, job, "running", iso(NOW + 15_000), current);
+    assert.equal(rowById(read(NOW + 15_000).rows, job).stageStep, undefined);
+    launch.run(current, 2, "ses_new", iso(NOW + 15_000));
+    const replaced = rowById(read(NOW + 15_000).rows, job);
+    assert.notEqual(replaced.primary?.key, primary.primary?.key);
+    assert.equal(replaced.primary?.sessionId, null);
+    assert.equal(replaced.primary?.activityAgeSec, null);
+    assert.equal(replaced.stageStep, undefined);
   } finally {
     store.close();
   }

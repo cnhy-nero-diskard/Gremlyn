@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { activityToolLabel, type ActivityBlock } from "../agent/activity.js";
 import { formatJsonRecord, type LogRecord, type LogSink } from "../log/logger.js";
 import { createPlainSink, formatPlainRecord } from "../log/presentation.js";
 import { createRedactor, redactStructuredFields } from "../log/redact.js";
@@ -8,6 +9,8 @@ import {
   readTerminalSnapshot,
   sanitizeTerminalText,
   type TerminalJobRow,
+  type TerminalActivity,
+  type TerminalSession,
   type TerminalSnapshot,
 } from "./projection.js";
 import { resolvePresentation, type TerminalOptions } from "./options.js";
@@ -32,15 +35,17 @@ function formatDuration(seconds: number): string {
  * is never repeated as `succeeded | last: succeeded`.
  */
 function stateLabel(job: TerminalJobRow): string {
+  const stage = job.stageStep === undefined ? job.stage : `${job.stage} [${job.stageStep}/5]`;
   return job.outcome !== null && job.outcome.toLowerCase() !== job.stage.toLowerCase()
-    ? `${job.stage} (${job.outcome})`
-    : job.stage;
+    ? `${stage} (${job.outcome})`
+    : stage;
 }
 
 /** A current-work row, indented under its lane label. No internal ids. */
 function workLine(job: TerminalJobRow, columns: number): string {
+  const attempt = job.attempt === undefined ? "" : ` | attempt ${job.attempt}`;
   if (columns >= 80) {
-    const suffix = ` PR #${job.pr} | ${stateLabel(job)} | ${formatDuration(job.elapsedSec)} elapsed`;
+    const suffix = ` PR #${job.pr}${attempt} | ${stateLabel(job)} | ${formatDuration(job.elapsedSec)} elapsed`;
     // Reserve the status suffix and renderer margin before truncating the repository.
     const repositoryWidth = Math.max(1, columns - 1 - 2 - suffix.length);
     return `  ${fitText(job.repository, repositoryWidth)}${suffix}`;
@@ -51,7 +56,43 @@ function workLine(job: TerminalJobRow, columns: number): string {
   const full = `${state} #${job.pr}`;
   const stage = `${job.stage} #${job.pr}`;
   const line = full.length <= width ? full : stage.length <= width ? stage : `#${job.pr}`;
-  return `${line} | ${job.repository} | ${formatDuration(job.elapsedSec)} elapsed`;
+  return `${line}${attempt} | ${job.repository} | ${formatDuration(job.elapsedSec)} elapsed`;
+}
+
+function sessionLines(
+  session: TerminalSession | undefined,
+  delegation: TerminalJobRow["delegation"],
+  columns: number,
+): string[] {
+  if (session === undefined)
+    return delegation === undefined ? [] : ["Session and delegation unavailable"];
+  const state = session.state === "invoked" ? "activity unknown" : session.state;
+  const elapsed = session.elapsedSec === null ? "time unknown" : formatDuration(session.elapsedSec);
+  const identity = `${session.agent ?? "agent unknown"} | ${session.model ?? "model unknown"}`;
+  const telemetry =
+    session.telemetry === "fresh"
+      ? `observed ${formatDuration(session.observationAgeSec ?? 0)} ago`
+      : `telemetry ${session.telemetry}`;
+  let activity = "activity unavailable";
+  if (session.activityAgeSec !== null) {
+    const age = formatDuration(session.activityAgeSec);
+    activity =
+      session.activityAgeSec >= 10 && session.telemetry === "fresh"
+        ? `no recent activity (${age} ago)`
+        : `${session.activityLabel ?? "last activity"} ${age} ago`;
+  }
+  const cancellation = session.cancellationRequested ? " | cancel requested" : "";
+  const heading = `Parent ${session.reference} | ${state}${cancellation}`;
+  const summary = `${heading} | ${elapsed} | ${identity}`;
+  const detail = `${activity} | ${telemetry} | delegation ${delegation ?? "unavailable"}`;
+  if (columns >= 64) return [summary, detail];
+  return [
+    heading,
+    `${elapsed} | ${identity}`,
+    telemetry,
+    activity,
+    `delegation ${delegation ?? "unavailable"}`,
+  ];
 }
 
 function fitText(text: string, width: number): string {
@@ -284,12 +325,31 @@ export function snapshotLines(
     let shown = totalRows;
     while (shown > 0 && workCost(shown) > available) shown -= 1;
 
+    const sessionRows = active
+      .slice(0, shown)
+      .map((job) => sessionLines(job.primary, job.delegation, columns));
+    let sessionBudget = available - workCost(shown);
+    const sessionCounts = sessionRows.map(() => 0);
+    for (
+      let depth = 0;
+      sessionBudget > 0 && sessionRows.some((lines) => lines.length > depth);
+      depth++
+    ) {
+      for (const [index, lines] of sessionRows.entries()) {
+        if (sessionBudget === 0) break;
+        if (lines.length > depth) {
+          sessionCounts[index] = depth + 1;
+          sessionBudget -= 1;
+        }
+      }
+    }
     let emitted = 0;
     if (shown > 0 && active.length > 0) {
       body.push(`Active (${snapshot.activeCount})`);
       for (const job of active) {
         if (emitted >= shown) break;
         body.push(workLine(job, columns));
+        body.push(...(sessionRows[emitted]?.slice(0, sessionCounts[emitted]) ?? []));
         emitted += 1;
       }
     }
@@ -325,6 +385,7 @@ export class TerminalPresentation {
   private renderer: AnchoredRenderer | undefined;
   private readonly plain: LogSink;
   private secrets: readonly string[];
+  private readonly activity = new Map<number, TerminalActivity>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private stopped = false;
   private readiness = "starting";
@@ -415,6 +476,29 @@ export class TerminalPresentation {
     if (success) this.lastSuccessAt = this.now();
   }
 
+  recordActivity(attemptId: number, block: ActivityBlock): void {
+    if (
+      this.stopped ||
+      this.mode !== "terminal" ||
+      block.role !== "parent" ||
+      block.sessionId === undefined ||
+      block.invocation === undefined
+    )
+      return;
+    const label = block.kind === "tool" ? activityToolLabel(block.text) : "agent update";
+    this.activity.delete(attemptId);
+    this.activity.set(attemptId, {
+      sessionId: block.sessionId,
+      invocationOrdinal: block.invocation,
+      at: block.at,
+      label,
+    });
+    if (this.activity.size > DEFAULT_TERMINAL_ROW_LIMIT * 8) {
+      const oldest = this.activity.keys().next().value;
+      if (oldest !== undefined) this.activity.delete(oldest);
+    }
+  }
+
   setSound(enabled: boolean, muted: boolean): void {
     this.enabled = enabled;
     this.muted = muted;
@@ -450,6 +534,7 @@ export class TerminalPresentation {
           pollObservation: { lastSuccessAt: this.lastSuccessAt, failed: this.failed },
           secrets: this.secrets,
           rowLimit: DEFAULT_TERMINAL_ROW_LIMIT,
+          activity: this.activity,
           ...(configuredRepositoryIds === undefined ? {} : { configuredRepositoryIds }),
         });
         const { columns, rows } = this.renderer?.dimensions ?? { columns: 80, rows: 24 };
@@ -480,6 +565,7 @@ export class TerminalPresentation {
     this.timer = undefined;
     this.observe = undefined;
     this.refresh = undefined;
+    this.activity.clear();
     try {
       this.renderer?.dispose();
     } finally {
@@ -529,6 +615,7 @@ export class TerminalPresentation {
   private degrade(): void {
     if (this.stopped || this.mode !== "terminal") return;
     this.mode = "plain";
+    this.activity.clear();
     try {
       this.renderer?.dispose();
     } catch {
