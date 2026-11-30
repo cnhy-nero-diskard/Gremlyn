@@ -41,23 +41,58 @@ established, the system SHALL fail closed and preserve the workspace.
 
 #### Scenario: Existing clean workspace is refreshed
 
-- **WHEN** a workspace exists, is clean, and is behind the remote head
+- **WHEN** a workspace exists, is clean, is behind the remote head, and has no
+  protected local tip, unresolved transition intent, or unexplained local work
 - **THEN** it is updated to the current head commit before the agent runs
+
+#### Scenario: Ordinary clean-behind refresh does not bypass tip protection
+
+- **WHEN** an ordinary refresh finds a clean workspace at a protected tip and the
+  remote is ahead, even if the remote history contains that tip
+- **THEN** cleanliness and remote ancestry do not admit ordinary reuse or refresh;
+  the tip remains durably reachable and preparation fails closed without
+  overwriting or discarding it
 
 #### Scenario: An explicit retry finds the latest retained tip
 
-- **WHEN** an isolated workspace is clean at the exact latest local tip recorded in the same job's retained-work lineage, and the remote is at a recorded baseline or its history contains a recorded lineage SHA
-- **THEN** the retry prepares at that exact tip and carries the full lineage and current remote SHA into publication without pushing or treating historical ancestry as proof of current validation during preparation
+- **WHEN** an explicit retry of the same job finds an isolated workspace clean at
+  the exact latest local tip R in that job's retained-work lineage, ownership and
+  provenance checks pass, and the observed remote SHA B is a recorded baseline or
+  its verified history contains a recorded lineage SHA
+- **THEN** the retry preserves and prepares at R, carries R, the full lineage, and
+  B separately into publication, and does not push during preparation; R being
+  protected does not bar this provenance-qualified retry, and its later
+  reconciliation and current-tree validation remain required
 
 #### Scenario: Clean workspace with unresolved local work is not refreshed
 
-- **WHEN** a clean workspace contains an unverified, unexplained, or recorded unpublished tip and the remote has moved ahead
-- **THEN** preparation preserves the tip in a durable reference or quarantined workspace and fails closed without refreshing, reusing, or overwriting the workspace
+- **WHEN** ordinary refresh/reuse or an explicit retry with ineligible,
+  ambiguous, or unproven provenance encounters a clean workspace containing an
+  unverified, unexplained, or recorded unpublished tip and the remote has moved
+  ahead
+- **THEN** preparation preserves the tip in a durable reference or quarantined
+  workspace and fails closed without refreshing, reusing, or overwriting the
+  workspace; only the explicit, same-job, provenance-qualified retry above may
+  use its protected tip after ownership checks
+
+#### Scenario: Lost push acknowledgement is reconciled after the remote advances
+
+- **WHEN** a push of recorded tip R has an unconfirmed result, the remote advances
+  to descendant D before an explicit retry of the same job, and verified remote
+  history contains R
+- **THEN** the retry preserves the protected workspace and admits R only after
+  provenance and ownership checks, carries R and D as distinct local and remote
+  SHAs, then reconciles to D and freshly inspects and validates D; it completes
+  without a duplicate push only if there is no remaining work to publish, those
+  checks pass, and the authoritative remote still names D
 
 #### Scenario: Remote changed before retry preparation
 
 - **WHEN** the remote SHA differs from the most recent recorded baseline before retry preparation
-- **THEN** preparation admits it only if it matches another recorded baseline or verified history contains a recorded lineage SHA; otherwise it fails closed without resetting, pushing, or discarding any retained tip
+- **THEN** a provenance-qualified explicit retry admits it only if it matches
+  another recorded baseline or verified history contains a recorded lineage SHA;
+  otherwise it fails closed without resetting, pushing, or discarding any
+  retained tip
 
 #### Scenario: An ahead commit has no matching prior-attempt evidence
 
@@ -77,11 +112,12 @@ recovery transition SHALL record its source and resulting tip and SHALL be
 followed by fresh inspection and validation before another publication decision.
 Any unexplained HEAD or snapshot movement fails closed.
 
-A clean ordinary no-op may make a recorded fast-forward to the exact current
+A clean ordinary no-op with no protected local tip, unresolved transition
+intent, or unexplained work may make a recorded fast-forward to the exact current
 authoritative remote tip without entering push recovery; it SHALL then repeat
 inspection and validation on that tip and verify the remote still names that
 SHA before reporting `no-changes`. This refresh is not permitted when local
-edits or unexplained commits exist.
+edits or any protected or unexplained commit exists.
 
 For an attempt with publishable work, if the remote head has moved while the pull
 request remains open on the expected branch, the job SHALL enter the bounded
@@ -123,9 +159,10 @@ force-push, rebase, or rewrite existing history.
 - **WHEN** the remote moves after preparation for a retry whose exact prepared local HEAD is the latest eligible tip in its retained lineage
 - **THEN** the bounded resilient-push loop fetches and merges the remote head, durably records the transition lineage, re-inspects and revalidates the resulting tree, and retries without force-pushing; every source retained SHA remains in the resulting history, or the attempt fails with all retained tips preserved
 
-#### Scenario: Clean ordinary no-op observes a moved remote
+#### Scenario: Clean ordinary no-op without protected work observes a moved remote
 
-- **WHEN** an ordinary attempt has no edits to publish and the remote moved after preparation
+- **WHEN** an ordinary attempt has no edits to publish, no protected local tip,
+  unresolved intent, or unexplained work, and the remote moved after preparation
 - **THEN** it never enters a push-recovery loop; it may fast-forward to the authoritative tip and freshly inspect and validate it, reporting `no-changes` only if the remote still names that SHA, otherwise it records a non-publishing safety disposition
 
 #### Scenario: Local HEAD changes without a supported transition
@@ -207,3 +244,104 @@ Each reclamation and each refusal SHALL be recorded with its target and reason.
 
 - **WHEN** publication of the latest intended tip in the retained lineage is verified, no other protected tip or unresolved intent remains, and the workspace has no active job, is clean, and is older than the configured minimum age
 - **THEN** the workspace is eligible for ordinary reclamation and the outcome is recorded
+
+### Requirement: Unsafe workspace state halts the job
+
+If the workspace cannot be brought to the expected state safely — it contains
+uncommitted modifications from a previous attempt, is in a conflicted or detached
+state, has diverged from admissible remote history, or is not a valid git checkout
+— the system SHALL fail the job with a specific reason rather than discarding the
+workspace contents.
+
+Recovery from such a state SHALL require an explicit operator action, except that
+an explicit retry MAY resume retained edits from a previous attempt of the same job
+when all of the following hold:
+
+- the previous attempt was interrupted, cancelled, ended abruptly while running
+  (a timeout or a nonzero agent exit), or was blocked from publishing because its
+  validation commands failed;
+- that attempt recorded uncommitted changes, and its deterministic workspace path
+  and expected branch still match;
+- the actual local HEAD equals the exact prepared local SHA recorded by that
+  attempt and that SHA is the exact latest eligible tip in the same job's durable
+  retained-work lineage;
+- after fetching, the current remote SHA is recorded as a lineage baseline or its
+  verified history contains a recorded lineage SHA; the prepared local SHA and
+  observed remote SHA SHALL be recorded and checked separately, and their
+  difference alone SHALL NOT make the local workspace diverged;
+- workspace ownership and provenance are established, no unresolved invocation
+  or quarantine blocks access, and the workspace is on the expected branch with
+  no conflicts or unmerged entries.
+
+For this admission, the prepared local SHA R is the base against which dirty
+workspace edits are resumed; the observed remote SHA B is the separately fetched
+remote state used for lineage admission and later reconciliation. A remote move
+does not authorize refreshing or merging B over the dirty workspace during
+preparation. The retry SHALL preserve the edits on R, then use the normal
+publication/reconciliation path and freshly inspect and validate any resulting
+tree. A mismatch, ambiguous lineage, unrelated job, failed ownership check,
+conflict, or quarantine SHALL continue to fail closed and preserve the work.
+
+Edits left by a validation failure are admitted on the same basis as the other
+cases and not as an exception to them: they were produced by this job's own agent,
+in this workspace, against the exact prepared local SHA. No other publishing
+failure SHALL be admitted. A blocked publication that retained nothing, whose
+lineage or ownership cannot be established, or that found the workspace
+inconsistent SHALL continue to halt the retry.
+
+#### Scenario: Leftover modifications without an abrupt-run retry
+
+- **WHEN** preparation finds uncommitted modifications without a retry admitted
+  by the conditions above
+- **THEN** the job fails with a reason identifying the unexpected state, the
+  modifications are preserved, and no agent runs
+
+#### Scenario: Retry resumes an attempt that failed validation
+
+- **WHEN** a retry follows a validation-failed attempt that made fresh
+  uncommitted edits on retained local tip R, the workspace HEAD remains exactly
+  R, the latest eligible same-job lineage tip is R, and the current remote SHA B
+  is admitted by the lineage checks, whether or not B differs from R
+- **THEN** the retry keeps the edits on R, records R and B separately, and runs
+  against the retained workspace without refreshing it to B; the existing
+  same-job, ownership, conflict, quarantine, and current-remote checks remain in
+  force
+
+#### Scenario: Retry resumes an abruptly ended attempt
+
+- **WHEN** an explicit retry follows an interrupted, cancelled, or abruptly ended
+  running attempt, and its exact prepared local SHA remains the latest eligible
+  same-job lineage tip with the remote admitted by lineage checks
+- **THEN** the retry preserves the retained modifications, prepares the workspace
+  at that local SHA without discarding them, and runs the agent there
+
+#### Scenario: Another publishing failure does not admit a resume
+
+- **WHEN** a retry follows a publishing failure other than validation failure and
+  the workspace holds uncommitted modifications
+- **THEN** the retry fails with the unexpected-state reason and the modifications
+  are preserved
+
+#### Scenario: Retry after a moved head quarantines stranded work and refreshes
+
+- **WHEN** a retry follows a `head-changed` failure or validation failure on a
+  superseded PR head, the workspace is on the expected branch without conflicts,
+  the edits do not meet same-job retained-lineage admission, and there is no
+  protected local commit tip that would be lost by the guarded reset
+- **THEN** the system fetches remote state, preserves the stranded edits as a
+  recorded quarantine artifact, resets only through the guarded reset path, and
+  runs the agent on the current head
+
+#### Scenario: Conflicted workspace
+
+- **WHEN** the workspace is in a conflicted or unmerged state
+- **THEN** the job fails with a specific reason and leaves the state intact for
+  inspection
+
+#### Scenario: Operator resets a workspace explicitly
+
+- **WHEN** an operator explicitly requests that a workspace be discarded and
+  recreated after confirming no protected tip remains or recording its audited
+  disposal
+- **THEN** the workspace is removed and rebuilt only through the guarded reset
+  path, and the action is recorded
