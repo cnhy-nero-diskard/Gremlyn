@@ -8,25 +8,43 @@
 
 - Use the existing publication and cancellation boundary for retained work.
 - Retain attributable publication and diagnostic facts independently of GitHub reply delivery.
-- Apply and archive `resilient-push-on-head-changed` first. Retained retries use its bounded fetch/merge/revalidate loop when the remote moves; the original retained SHA remains attributable through that transition.
+- Apply and archive `resilient-push-on-head-changed` first. Retained retries use its bounded fetch/merge/revalidate loop only when publishable work exists; the original retained SHA remains attributable through each transition.
 
 ## Decisions
 
 ### Discover retained work during preparation
 
-In `ResolutionOrchestrator`, use an explicit retry of the same job and prior attempt evidence to qualify a candidate. Match the isolated workspace, branch and exact local commit against the recorded attempt and its base. Use the prior publication-stage evidence to establish provenance, then run the current inspection and configured validations. Existing quarantine, branch, ownership and workspace checks still govern admission. A local descendant of the base alone cannot establish provenance.
+In `ResolutionOrchestrator`, use an explicit retry of the same job and prior attempt evidence to qualify retained work. Match the isolated workspace, branch and exact local HEAD to the latest eligible tip in a durable lineage, not just the original retained SHA. Use prior publication-stage evidence to establish provenance, then run current inspection and configured validations. Existing quarantine, branch, ownership and workspace checks still govern admission. A local descendant of the base alone cannot establish provenance. At retry preparation, admit a changed remote only when its exact SHA matches a recorded lineage baseline or its history is verified to contain a recorded lineage SHA; otherwise fail closed and preserve all local work.
 
-Carry the candidate, source attempt, local prepared SHA and independently fetched remote baseline through the preparation result. Keep the ordinary workspace refresh path for attempts without a candidate. Preserve unexplained ahead commits for inspection. Recording a preparation-time push would fix the missing accounting, but staging the commit locally until publishing also gives the retry the existing validation and cancellation boundaries.
+Carry the candidate, source attempt, full lineage, local prepared SHA and independently fetched remote SHA through preparation. Keep the ordinary workspace refresh path for attempts without a candidate. Preserve unexplained ahead commits for inspection. Recording a preparation-time push would fix the missing accounting, but staging the commit locally until publishing also gives the retry the existing validation and cancellation boundaries.
 
-Before classifying a no-op or publishing, verify that local HEAD is still the exact prepared SHA and that the index/worktree snapshot has not drifted since independent inspection. A changed HEAD or snapshot fails closed unless it is a recorded transition produced by the resilient-push loop and followed by fresh inspection and validation. This rejects agent-created or reset commits, validation-side movement, and replacement of a retained candidate even when the tree is clean.
+Before classifying a no-op or creating an orchestrator commit, verify that local HEAD is still the exact prepared SHA and that the index/worktree snapshot has not drifted since independent inspection. Record the exact orchestrator-created intended SHA and provenance before attempting its push; at the push boundary verify HEAD still equals that SHA and push that exact SHA. A changed HEAD or snapshot fails closed unless it is a durable recovery transition followed by fresh inspection and validation. This rejects agent-created or reset commits, validation-side movement, and replacement of a retained candidate even when the tree is clean.
+
+Each supported local transition has durable lineage containing its source tip and attempt, source/observed remote SHA, exact resulting local tip, transition kind, validation evidence for the resulting tree, and publication state. Persist a recovery-transition intent before merge or commit creation, then persist the resulting tip before a push can start. Before an attempt can terminate, persist its latest inspection/validation result (or an explicit pending state) and push state for every lineage tip. If restart occurs between recovery commit creation and push-intent persistence, reconcile HEAD only against that prior intent and its exact source/remote evidence, then re-inspect and revalidate; an unmatched or ambiguous tip fails closed. A later explicit retry selects the latest exact eligible lineage tip. A failed or unconfirmed newer tip does not replace or erase the original retained SHA's provenance; both remain protected until the latest tip is verified published or an audited disposal is recorded.
+
+Failure, cancellation, or interruption after a recovery commit MUST leave its
+transition and exact tip recoverable for the next explicit retry. A local SHA
+that cannot be uniquely explained by the durable transition intent remains
+ineligible for publication and is preserved for inspection. If the remote moved
+before retry preparation, its exact tip is admitted only at a recorded baseline
+or when verified history contains a recorded lineage SHA; admission does not
+replace publication-boundary reconciliation or current-tree validation.
 
 ### Verify and record publication at the publishing boundary
 
-Check the GitHub PR's open state and expected branch identity. Read the exact remote branch ref through Git for commit checks. If the remote is at the expected base, the retry can fast-forward the exact retained SHA when the tree is clean. If the remote already contains the retained SHA, record it as present and avoid a redundant push. A moved remote enters the bounded resilient-push loop (fetch, merge, inspect, revalidate, retry); the retained SHA must remain in the resulting history, transitions are recorded, and no force-push or history rewrite is allowed. New validated edits can use the ordinary commit path on top of the retained commit.
+At every commit, recovery, push, and no-push completion boundary, recheck that the PR is open on the expected branch, the authoritative remote ref is known, and cancellation has not arrived. Read the exact remote branch ref through Git. Remote ancestry of R proves only that R is present; it does not prove a later remote tree contains the effective fix, that a newer intended tip is present, or that the current tree was validated. Reconcile to the authoritative tip and inspect/revalidate its current tree before reporting current success. If there are no remaining edits or commits to publish and the reconciled, validated local tip equals the authoritative tip, complete without pushing. Fresh edits on R or a later retained tip require normal bounded reconciliation and publication even if R is already remote. Run the bounded resilient-push loop only when publishable work exists; keep the retained lineage in resulting history, record each transition, and never force-push or rewrite history.
 
-Automatic reclamation is not publication evidence. Any workspace containing a job's eligible retained commit whose publication is unverified remains protected regardless of terminal status, age, or whether it is a linked worktree or fallback clone. Keep the local copy until verified publication or an explicit, audited operator disposal.
+Presence of R, presence of an exact intended tip, the current remote ref SHA,
+and validation of the current tree SHA are separate evidence. A clean descendant
+retry may finish without a push only after moving to the authoritative tip and
+revalidating that exact tree with no remaining edits or commits; fresh edits
+always remain publishable work even if R is already reachable remotely.
 
-Record the intended SHA and provenance before the push, then persist the result at the push boundary. For a recovery push, re-read the remote ref to verify the result. Preserve whether the remote already held the commit, Git acknowledged a push, or remote confirmation was unavailable. An interrupted attempt can still retain those facts. On a later explicit retry, verified remote presence can reconcile a lost acknowledgement without falsely attributing a new push.
+Separate the pre-commit and post-commit guards. Before an ordinary orchestrator commit, HEAD and the inspected snapshot must still equal the prepared state. Afterward, compare HEAD with the recorded intended SHA and push that exact SHA; ordinary commit creation is not an unexplained movement. A clean ordinary no-op with a moved remote never enters push recovery: it can record a fast-forward to the exact remote tip and freshly inspect/revalidate, reporting `no-changes` only if the remote still names that SHA, or end in a non-publishing safety disposition. Recheck PR, remote, and cancellation at both phase boundaries and each recovery/push iteration, including before no-push completion.
+
+Automatic reclamation is not publication evidence. Any workspace containing a job's eligible retained lineage with an unverified latest tip remains protected regardless of terminal status, age, or whether it is a linked worktree or fallback clone. Keep the original retained SHA and every newer unpublished recovery tip until the latest intended tip is verified published or an explicit, audited operator disposal is recorded.
+
+Record the intended SHA and provenance before the push, then persist the result at the push boundary. For a recovery push, re-read the remote ref to verify the result. Preserve whether the remote contains that exact intended SHA, Git acknowledged a push, or remote confirmation was unavailable; presence of only an older ancestor is separate evidence. An interrupted attempt can still retain those facts. On a later explicit retry, verified presence of the exact intended SHA can reconcile a lost acknowledgement without falsely attributing a new push.
 
 Extend attempt storage and projections without overloading `pushed` as an assertion that this attempt sent a commit when it merely observed remote presence. GitHub reply delivery uses its own status. Record the publication outcome even if posting fails, and avoid a success reply until the publication evidence is established.
 
@@ -38,8 +56,8 @@ Preserve the subprocess exit code and bounded stderr through both the normal pus
 
 - GitHub PR metadata can lag the remote branch. Verify the SHA through Git and use GitHub for PR state and branch identity.
 - A retained retry can encounter a remote move after preparation. Applying the resilient-push change first gives both plans one bounded recovery contract; exhaustion fails without deleting the retained candidate or force-pushing.
-- Git and SQLite cannot update atomically. A recorded push intent and authoritative ref verification let a later retry reconcile the result. A branch that has moved again is treated according to the recorded evidence and current safety checks.
-- A retry now waits for its checks before publishing the retained commit. It keeps the existing commit available for inspection if a check fails or the operator cancels.
+- Git and SQLite cannot update atomically. Persist transition intent before local recovery changes, then use authoritative ref verification to reconcile restart outcomes. A branch that has moved again is treated according to recorded lineage and current safety checks.
+- A retry now waits for its checks before publishing retained work. It keeps every lineage tip available for inspection if a check fails or the operator cancels.
 
 ## Migration Plan
 

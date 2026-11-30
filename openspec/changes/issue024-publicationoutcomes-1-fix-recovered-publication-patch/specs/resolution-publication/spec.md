@@ -7,7 +7,7 @@ own report. A successful agent exit SHALL NOT by itself authorize publication.
 
 #### Scenario: Agent reports success but changed nothing
 
-- **WHEN** the agent exits successfully, workspace and PR checks and configured validation pass, the workspace has no modifications, there is no eligible retained commit, and local HEAD and the inspected workspace snapshot still match the prepared state
+- **WHEN** the agent exits successfully, workspace and PR checks and configured validation pass, the workspace has no modifications, there is no eligible retained lineage, and local HEAD and the inspected workspace snapshot still match the prepared state and authoritative remote tip
 - **THEN** nothing is committed or pushed, and the outcome records that no changes
   were made
 
@@ -18,22 +18,56 @@ own report. A successful agent exit SHALL NOT by itself authorize publication.
 
 ### Requirement: Publication preconditions
 
-The system SHALL publish results only when all of the following hold. If any fails,
-nothing SHALL be committed or pushed.
+The system SHALL create or publish results only at the phase whose preconditions
+hold. A failed pre-commit check SHALL prevent a new commit and push. A failed
+post-commit check SHALL prevent the push and retain the already-created local
+commit for inspection.
+
+The following preconditions apply to the corresponding commit, push, or no-push
+completion boundary:
 
 - The agent exited successfully.
-- The workspace contains modifications or holds an eligible retained commit to publish.
+- For a push, the workspace contains modifications or holds the exact latest
+  eligible retained-work lineage tip to publish. Remote ancestry of an older
+  retained SHA alone does not satisfy this condition or prove that its changes
+  remain in the current tree.
 - Workspace inspection found no inconsistent state.
 - All configured validation commands succeeded.
-- Local HEAD is the exact prepared local SHA (the prepared baseline or eligible retained candidate), and the index/worktree snapshot used by inspection is unchanged at the publication decision. The only permitted HEAD transition is a recorded resilient-push merge/recovery transition followed by fresh inspection and validation; an unexplained agent, reset, validation, or candidate-replacement transition fails closed.
-- The authoritative remote ref still matches the remote head observed during preparation, or a retained commit is verified as already present, or the moved head has been reconciled by the bounded resilient-push loop. A retained SHA used through recovery remains in the resulting history.
-- The pull request is still open and names the expected head branch.
+- Before an orchestrator-owned commit, local HEAD is the exact prepared local
+  SHA (the prepared baseline or latest eligible retained tip), and the
+  index/worktree snapshot used by inspection is unchanged. An ordinary commit
+  may move HEAD only after these checks pass; the orchestrator durably records
+  its exact intended SHA and provenance before push.
+- At the push boundary, local HEAD is still that exact recorded intended SHA and
+  the push targets that SHA. A recovery transition is durably linked to its
+  source tip and remote SHA, then freshly inspected and validated before it may
+  be pushed. An unexplained agent, reset, validation, or candidate-replacement
+  transition fails closed.
+- The authoritative remote ref matches the observed baseline, or publishable
+  work is reconciled through the bounded resilient-push loop. For a clean
+  no-op, a moved remote may be fast-forwarded without pushing, followed by fresh
+  inspection and validation; the remote must still name that refreshed SHA
+  before `no-changes` is reported, otherwise the attempt takes a non-publishing
+  safety disposition. A retained SHA being an ancestor of the remote is not
+  proof that the current intended tip or validated tree is present. Any no-push
+  completion requires no remaining edits or commits to publish and fresh
+  inspection and validation of the workspace reconciled to the authoritative
+  tip.
+- The pull request is still open and names the expected head branch, and
+  cancellation has not been observed, at each commit, merge, push, and no-push
+  completion boundary.
+
+At each such boundary the system SHALL re-read the pull request state and head
+branch, authoritative remote ref, and cancellation signal before starting the
+next action. Stale or unavailable facts SHALL fail closed unless the applicable
+bounded reconciliation or clean no-op refresh path resolves them.
 
 #### Scenario: Any precondition failure blocks publication
 
 - **WHEN** any publication precondition is not satisfied
-- **THEN** no commit is pushed and the recorded outcome names the precondition that
-  failed
+- **THEN** the next commit or push is not started, any already-created eligible
+  local commit is retained, and the recorded outcome names the failed
+  precondition
 
 #### Scenario: A clean tree has unexplained local HEAD movement
 
@@ -45,18 +79,50 @@ nothing SHALL be committed or pushed.
 - **WHEN** validation changes the index or worktree after independent inspection and no supported recovery transition accounts for the change
 - **THEN** the inspection is stale, publication and `no-changes` classification are refused, and the attempt records the provenance failure
 
+#### Scenario: Ordinary new edits use a recorded intended SHA
+
+- **WHEN** an ordinary attempt has new edits and all pre-commit checks pass
+- **THEN** the orchestrator creates and records the intended commit SHA, rechecks
+  PR state, remote state, and cancellation, verifies HEAD still equals that SHA,
+  and pushes exactly that SHA
+
+#### Scenario: HEAD drifts after the orchestrator commit
+
+- **WHEN** local HEAD changes after the intended commit is recorded and before
+  the push boundary
+- **THEN** the attempt fails closed without pushing the drifted HEAD and retains
+  the intended commit and unexplained local work for inspection
+
+#### Scenario: Clean ordinary no-op sees a moved remote
+
+- **WHEN** an ordinary attempt has no edits and discovers that the remote moved
+  after preparation
+- **THEN** it does not start a push-recovery loop; it may fast-forward to the
+  authoritative tip and freshly inspect and validate it before reporting
+  `no-changes` only if the remote still names that tip, otherwise it records a
+  non-publishing safety disposition
+
 ### Requirement: Commit and push policy
 
 When publication proceeds for new edits, the system SHALL create a commit in the
 workspace with a deterministic, attributable message that references the
-originating review comment and SHALL push it to the existing pull request head
-branch. When a clean retry publishes a retained commit, the system SHALL reuse
-that exact commit. A moved remote SHALL use the bounded resilient-push loop: fetch
-and merge the remote head into the workspace, re-inspect and re-run validation,
-then retry the push within the configured bound. A retained commit SHALL remain
-an ancestor of any resulting recovery tip; recovery merges and conflict-resolution
-commits are recorded as transitions and SHALL NOT rewrite existing history.
-The resulting commit identifier SHALL be recorded.
+originating review comment, durably record its exact intended SHA, and push that
+SHA to the existing pull request head branch after rechecking PR state, remote
+state, and cancellation. When a clean retry publishes retained work, the system
+SHALL reuse the exact latest eligible lineage tip. If the remote already
+contains an older retained SHA but there are fresh edits or a newer local tip,
+the system SHALL reconcile and publish the current intended tip; it SHALL NOT
+classify historical ancestry as an already-present completion. A no-push
+completion is permitted only when there are no remaining edits or commits to
+publish and the workspace has been reconciled, inspected, and validated at the
+authoritative remote tip. A moved remote SHALL use the bounded
+resilient-push loop only while publishable work exists: fetch and merge the
+remote head into the workspace, durably record the transition, re-inspect and
+re-run validation, then retry within the configured bound. A retained lineage
+SHA SHALL remain an ancestor of any resulting recovery tip; recovery merges and
+conflict-resolution commits SHALL be recorded as transitions and SHALL NOT
+rewrite existing history. The resulting intended tip identifier SHALL be
+recorded.
 
 The system SHALL NOT force-push, rebase, or rewrite existing history, SHALL NOT
 create or delete branches, and SHALL NOT merge the pull request. A local merge
@@ -72,6 +138,13 @@ human whose email is verified by GitHub.
 - **WHEN** all publication preconditions hold and the workspace contains new edits
 - **THEN** a commit is created and pushed to the pull request head branch and its
   identifier is recorded on the attempt
+
+#### Scenario: An older retained SHA is present while fresh edits remain
+
+- **WHEN** the authoritative remote contains the original retained SHA but the
+  retry has fresh edits or a newer retained lineage tip
+- **THEN** it reconciles and publishes the current validated intended tip instead
+  of returning an already-present success without publishing the remaining work
 
 #### Scenario: Human attribution with bot publication
 
@@ -92,8 +165,37 @@ human whose email is verified by GitHub.
 
 #### Scenario: Retained retry recovers a moved remote
 
-- **WHEN** a retry starts from an eligible retained SHA and the authoritative remote head moves after preparation
-- **THEN** the bounded resilient-push loop merges the remote head, re-inspects and revalidates, and publishes only if the retained SHA remains in the resulting history; otherwise the attempt fails with the retained commit preserved and no force-push
+- **WHEN** a retry starts from the exact latest eligible retained-work lineage tip and the authoritative remote head moves after preparation
+- **THEN** the bounded resilient-push loop merges the remote head, re-inspects and revalidates, and publishes only if the lineage remains in the resulting history; otherwise the attempt fails with every retained tip preserved and no force-push
+
+#### Scenario: Retry recovers a durable later tip after an interrupted push
+
+- **WHEN** an earlier attempt retained SHA R, a retry durably records a recovery
+  transition from R to validated merge tip M, and the push fails or the process
+  stops before its result is confirmed
+- **THEN** a later explicit retry selects exact tip M from the durable lineage,
+  re-inspects and revalidates it, preserves R as an ancestor, and continues only
+  within the bounded reconciliation and publication rules
+
+#### Scenario: Three-attempt recovery preserves a newer unpublished tip
+
+- **WHEN** attempt one retains R after a rejected push, attempt two reconciles a
+  moved remote into M and then its push fails, is cancelled, or is interrupted
+  before publication is confirmed
+- **THEN** attempt two durably records the R-to-M transition and its validation
+  and push state before termination; a third explicit retry selects exact M,
+  re-inspects and revalidates it, preserves R in history, and continues within
+  the recovery bound without discarding or republishing unexplained work
+
+#### Scenario: Restart between recovery commit and push-intent persistence
+
+- **WHEN** the process restarts after creating recovery tip M but before persisting
+  push intent
+- **THEN** a durable transition intent written before the merge allows M to be
+  matched as the unique supported result of its exact source tip and remote SHA;
+  the retry records M with validation pending and revalidates it before
+  publication, while an unmatched or ambiguous local tip fails closed and is
+  preserved
 
 #### Scenario: Pull request is never merged
 
@@ -148,15 +250,15 @@ The reply SHALL NOT contain raw agent transcripts, credentials, or secret values
 ### Requirement: Retained publication evidence is durable
 
 A retry SHALL publish only retained work backed by its own job's prior-attempt
-record and the current inspection and validation results. It SHALL durably
-record the source attempt, commit and publication result. The console and PR
-reply SHALL distinguish a verified recovery push, an eligible commit already
-present in the authoritative remote history, and a failed or unconfirmed
-publication.
+record and current inspection and validation. Each supported transition SHALL
+record its source attempt and tip, observed remote SHA, exact resulting tip,
+validation result or pending state, and push state before the attempt
+terminates. A retry SHALL select only the latest eligible exact local tip and
+re-inspect/revalidate it before publication.
 
-#### Scenario: Recovery publishes a retained commit
+#### Scenario: Recovery publishes the latest retained tip
 
-- **WHEN** a prior attempt created a validated commit and its push failed, the retry finishes with no new edits and passes validation, and a fast-forward push of the retained commit is verified at the target ref
+- **WHEN** a prior attempt created a validated lineage tip and its push failed, the retry finishes with no new edits and passes validation, and publication of that exact tip is verified at the target ref
 - **THEN** the retry succeeds, records the recovered SHA and its source attempt, and reports the recovered publication without creating another commit
 
 #### Scenario: Recovery includes fresh validated edits
@@ -174,15 +276,46 @@ publication.
 - **WHEN** the recovery push fails or the remote result cannot be verified
 - **THEN** the attempt records the failure and available publication evidence without claiming verified success, and retains the commit for inspection
 
-#### Scenario: Reclamation cannot remove an unpublished retained commit
+#### Scenario: Reclamation cannot remove an unpublished retained lineage
 
-- **WHEN** a terminal attempt has an eligible retained commit whose publication is failed or unconfirmed and the workspace otherwise meets age and cleanliness criteria
-- **THEN** automatic reclamation retains the workspace and records the protection reason until publication is verified or the operator explicitly disposes of the retained work
+- **WHEN** a terminal attempt has an eligible retained lineage whose latest tip is failed or unconfirmed and the workspace otherwise meets age and cleanliness criteria
+- **THEN** automatic reclamation retains the workspace and all lineage tips and records the protection reason until publication is verified or the operator explicitly disposes of the retained work
 
 #### Scenario: Published recovery cannot be reported
 
 - **WHEN** a recovery push is verified and the GitHub reply cannot be posted
 - **THEN** the attempt remains successful with its recovered commit recorded and reporting marked failed separately
+
+### Requirement: Current publication evidence names the intended tip
+
+The system SHALL distinguish presence of the exact current intended tip from
+historical ancestry of an earlier retained SHA. An ancestor's presence alone
+does not prove that the current tree is effective or validated. The console and
+PR reply SHALL distinguish verified recovery publication, exact intended-tip
+presence, and failed or unconfirmed publication.
+
+#### Scenario: Publication facts identify distinct SHAs
+
+- **WHEN** a retained SHA is reachable from a later remote descendant
+- **THEN** the system records retained-SHA reachability, exact intended-SHA
+  reachability, the authoritative remote ref's current SHA, and validation
+  bound to the exact inspected tree SHA as separate facts; none implies the
+  others or proves that the later tree preserves the retained change
+
+#### Scenario: Current remote descendant is validated before no-push completion
+
+- **WHEN** the remote contains an eligible retained SHA but is at a later tip and
+  no local edits or commits remain to publish
+- **THEN** the workspace is reconciled to the exact remote tip and that current
+  tree is freshly inspected and validated before no-push completion
+
+#### Scenario: Retained ancestor does not prove the fix remains effective
+
+- **WHEN** the current remote descendant changes or reverts the retained fix
+- **THEN** the system inspects and validates the current remote tree rather than
+  inferring success from ancestry; if current inspection or configured
+  validation detects the changed or reverted fix, success is withheld and the
+  retained lineage remains available for inspection
 
 ### Requirement: Git publication failure details are actionable and redacted
 

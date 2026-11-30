@@ -312,10 +312,14 @@ test("a compare-and-set save applies atomically, audits once, and updates the pe
   store.close();
 });
 
-test("one applied profile yields one audit action and one runtime SSE refresh", async () => {
+test("one applied profile yields one audit action and one runtime SSE refresh", async (t) => {
   const fixture = openStore();
   const { store, options, opencodeRepoId } = fixture;
   const app = buildConsoleServer(options);
+  t.after(async () => {
+    await app.close();
+    store.close();
+  });
   await app.listen({ host: "127.0.0.1", port: 0 });
   const address = app.server.address();
   assert.ok(address && typeof address === "object");
@@ -327,39 +331,38 @@ test("one applied profile yields one audit action and one runtime SSE refresh", 
         port: address.port,
         path: "/stream",
         headers: AUTH,
+        signal: AbortSignal.timeout(3_000),
       });
-      let buffer = "";
-      let initialSeen = false;
-      const timeout = setTimeout(() => {
-        req.destroy();
-        reject(new Error("SSE did not deliver a change after the profile save"));
-      }, 3_000);
-      req.on("response", (response) => {
+      req.on("response", async (response) => {
         response.setEncoding("utf8");
-        response.on("data", (chunk: string) => {
-          buffer += chunk;
-          const events = buffer.split("\n\n").filter((event) => event.startsWith("event: "));
-          if (!initialSeen && events.length >= 1) {
-            initialSeen = true;
-            void saveThroughRoute(app, opencodeRepoId, 0, validProfileInput());
+        let buffer = "";
+        let initialSeen = false;
+        try {
+          for await (const chunk of response) {
+            buffer += chunk;
+            const events = buffer
+              .split("\n\n")
+              .slice(0, -1)
+              .filter((event) => event.startsWith("event: "));
+            if (!initialSeen && events.length >= 1) {
+              initialSeen = true;
+              const saved = await saveThroughRoute(app, opencodeRepoId, 0, validProfileInput());
+              assert.equal(saved.statusCode, 200);
+            }
+            if (events.length < 2) continue;
+            const line = events[1]!.split("\n").find((entry) => entry.startsWith("data: "));
+            assert.ok(line);
+            resolve(JSON.parse(line.slice("data: ".length)));
+            return;
           }
-          if (events.length < 2) return;
-          const line = events[1]!.split("\n").find((entry) => entry.startsWith("data: "));
-          assert.ok(line);
-          clearTimeout(timeout);
+          reject(new Error("SSE closed before delivering a change after the profile save"));
+        } catch (error) {
+          reject(error);
+        } finally {
           req.destroy();
-          resolve(
-            JSON.parse(line.slice("data: ".length)) as {
-              kind: string;
-              fragments: Record<string, string>;
-            },
-          );
-        });
-        response.on("error", reject);
+        }
       });
-      req.on("error", (error) => {
-        if ((error as NodeJS.ErrnoException).code !== "ECONNRESET") reject(error);
-      });
+      req.on("error", reject);
       req.end();
     },
   );
@@ -368,9 +371,6 @@ test("one applied profile yields one audit action and one runtime SSE refresh", 
   assert.match(refreshed.fragments.repositories ?? "", /revision 1/u);
   assert.equal(refreshed.fragments.repositories?.includes(PRIVATE_INSTRUCTION), false);
   assert.equal(new OperatorActionStore(store.db).list().length, 1);
-
-  await app.close();
-  store.close();
 });
 
 test("a stale expected revision conflicts with 409 and changes nothing", async () => {

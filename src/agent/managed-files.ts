@@ -303,6 +303,7 @@ function firstSymlinkComponent(worktree: string, relative: string): string | und
       throw error;
     }
     if (entry.isSymbolicLink()) return current;
+    if (!entry.isDirectory()) return undefined;
   }
   return undefined;
 }
