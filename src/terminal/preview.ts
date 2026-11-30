@@ -53,7 +53,7 @@ function projectSnapshot(
   const redact = createRedactor(secrets);
   let firstSeq = 0;
   let lastSeq = 0;
-  let gap = false;
+  let gap = value.streamGapInvocation === session.invocationOrdinal;
   const eligible: { seq: number; kind: "tool" | "text"; text: string }[] = [];
   for (const block of value.blocks as unknown[]) {
     if (

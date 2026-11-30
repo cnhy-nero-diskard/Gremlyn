@@ -69,6 +69,8 @@ export interface ActivityBlock {
 
 export interface AgentActivity {
   blocks: ActivityBlock[];
+  /** Latest parent stream that dropped lines whose ownership could not be determined. */
+  streamGapInvocation?: number;
   toolCalls: number;
   iterations: number;
   /** Latest token usage the stream reported, when it reported any. */
@@ -677,6 +679,7 @@ export class ActivityRecorder implements ActivityMapperContext {
   private readonly blocks: ActivityBlock[] = [];
   private open = new Map<ActivityKind, ActivityBlock>();
   private seq = 0;
+  private streamGapInvocation: number | undefined;
   private toolCalls = 0;
   private iterations = 0;
   private usage: Record<string, unknown> | null = null;
@@ -741,7 +744,17 @@ export class ActivityRecorder implements ActivityMapperContext {
     const expected = this.attributed.sessionId;
     if (expected === undefined) return true;
     const ownership = this.sessionReader?.(line);
-    return ownership?.kind === "valid" && ownership.sessionId === expected;
+    if (ownership?.kind === "valid") return ownership.sessionId === expected;
+    const invocation = this.attributed.invocation;
+    if (
+      this.attributed.role === "parent" &&
+      invocation !== undefined &&
+      invocation !== this.streamGapInvocation
+    ) {
+      this.streamGapInvocation = invocation;
+      this.dirty = true;
+    }
+    return false;
   }
 
   /** The verified attribution fields to stamp onto a new block, if any. */
@@ -837,6 +850,9 @@ export class ActivityRecorder implements ActivityMapperContext {
     this.dirty = false;
     return {
       blocks: this.blocks.map((block) => ({ ...block })),
+      ...(this.streamGapInvocation === undefined
+        ? {}
+        : { streamGapInvocation: this.streamGapInvocation }),
       toolCalls: this.toolCalls,
       iterations: this.iterations,
       usage: this.usage,

@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { activityPath, ActivityRecorder, opencodeLineMapper } from "../src/agent/activity.js";
+import {
+  activityPath,
+  ActivityRecorder,
+  opencodeLineMapper,
+  writeActivity,
+} from "../src/agent/activity.js";
 import { createPromptExcerptDetector } from "../src/agent/prompt.js";
 import {
   MAX_PREVIEW_SNAPSHOT_BYTES,
@@ -181,6 +186,66 @@ test("missing, oversized, partial or reordered snapshots degrade and a reconnect
     "second fixture output",
     "new fixture output",
   ]);
+});
+
+test("ambiguous dropped stream events leave a coverage gap for their invocation", async (t) => {
+  const { dataDir } = await fixture(t);
+  const recorder = new ActivityRecorder(
+    opencodeLineMapper,
+    undefined,
+    createPromptExcerptDetector("Handle review feedback."),
+  );
+  const push = (text: string, sessionId: unknown, from = parent) =>
+    recorder.push(JSON.stringify({ type: "text", sessionID: sessionId, part: { text } }), {
+      sessionId: from.sessionId!,
+      rootSessionId: from.sessionId!,
+      invocation: from.invocationOrdinal!,
+      role: "parent",
+    });
+  push("Verified first output", parent.sessionId);
+  writeActivity(dataDir, parent.attemptId, recorder.snapshot());
+  push("Foreign payload", "ses_child");
+  assert.equal(recorder.hasChanges, false);
+  assert.deepEqual(await readTerminalPreview(dataDir, parent, []), {
+    events: [{ seq: 1, line: "Verified first output" }],
+    firstSeq: 1,
+    lastSeq: 1,
+    truncated: false,
+    gap: false,
+  });
+
+  push("Unknown payload", undefined);
+  assert.equal(recorder.hasChanges, true);
+  const dropped = recorder.snapshot();
+  assert.equal(dropped.blocks.length, 1);
+  assert.equal(dropped.streamGapInvocation, parent.invocationOrdinal);
+  writeActivity(dataDir, parent.attemptId, dropped);
+  const trailingGap = readTerminalPreview(dataDir, parent, []);
+  const peek = new TerminalPeek(() => trailingGap);
+  peek.select(parent);
+  peek.refresh(parent, 0);
+  await trailingGap;
+  await setImmediate();
+  assert.deepEqual(peek.lines(parent, 6), ["Following | Coverage gap", "Verified first output"]);
+  push("Malformed payload", 42);
+  push("Verified second output", parent.sessionId);
+  const next = { ...parent, sessionId: "ses_retry", invocationOrdinal: parent.invocationOrdinal! + 1 };
+  push("Output from retry", next.sessionId, next);
+  const resumed = recorder.snapshot();
+  assert.deepEqual(resumed.blocks.map((block) => block.seq), [1, 2, 3]);
+  assert.doesNotMatch(JSON.stringify(resumed), /payload/i);
+  writeActivity(dataDir, parent.attemptId, resumed);
+
+  const result = await readTerminalPreview(dataDir, parent, []);
+  if (typeof result === "string") assert.fail(result);
+  assert.equal(result.gap, true);
+  assert.deepEqual(
+    result.events.map((event) => event.line),
+    ["Verified first output", "Verified second output"],
+  );
+  const retry = await readTerminalPreview(dataDir, next, []);
+  if (typeof retry === "string") assert.fail(retry);
+  assert.equal(retry.gap, false);
 });
 
 test("pause pins the selected tail, reports eviction and resumes without replay across sessions", async (t) => {
