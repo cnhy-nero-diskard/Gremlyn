@@ -13,6 +13,7 @@ import {
   opencodeLineMapper,
   writeActivity,
 } from "../src/agent/activity.js";
+import { createPromptExcerptDetector } from "../src/agent/prompt.js";
 import { FixtureGitHubClient } from "../src/github/fixture.js";
 import { createShutdownHandler } from "../src/index.js";
 import { createDefaultCommandRegistry } from "../src/ingest/commands.js";
@@ -416,7 +417,11 @@ test("sustained output and blocked terminal writes leave job execution, logs and
     await waitFor(() => fixture.stream.output.length > beforeBlock, "first blocked terminal write");
     const accepted = fixture.stream.output.length;
     fixture.presentation.controlMonitor("peek");
-    const recorder = new ActivityRecorder(opencodeLineMapper);
+    const recorder = new ActivityRecorder(
+      opencodeLineMapper,
+      undefined,
+      createPromptExcerptDetector("Make a small, targeted change."),
+    );
     const padding = "verbose fixture ".repeat(200);
     const attribution = {
       sessionId,

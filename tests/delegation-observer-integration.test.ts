@@ -634,6 +634,7 @@ test("the terminal shows independently observed child lifecycle when only the re
           kind: "text",
           text: "Parent stream only",
           done: true,
+          privatePrompt: false,
           role: "parent",
           sessionId: primary.sessionId!,
           rootSessionId: primary.sessionId!,

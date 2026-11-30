@@ -83,7 +83,11 @@ import {
   type ProviderCatalogSnapshot,
 } from "../agent/provider-catalog.js";
 import { writeAgentOutput } from "../agent/output.js";
-import { buildResolutionPrompt, type InheritedValidationFailure } from "../agent/prompt.js";
+import {
+  buildResolutionPrompt,
+  createPromptExcerptDetector,
+  type InheritedValidationFailure,
+} from "../agent/prompt.js";
 import { reconstructReviewContext } from "../context/review.js";
 import { authorizeCommand } from "../gate/authorize.js";
 import type { GitHubClient } from "../github/client.js";
@@ -2624,22 +2628,10 @@ export class ResolutionOrchestrator {
         this.options.orchestratorLogin,
         inheritedFailure,
       );
-      const normalizePromptText = (text: string): string => text.replace(/\s+/g, " ").trim();
-      const privatePrompt = normalizePromptText(prompt);
-      const privateLines = prompt
-        .split("\n")
-        .map(normalizePromptText)
-        .filter((line) => line.length >= 12);
       const recorder = new ActivityRecorder(
         ACTIVITY_LINE_MAPPERS[executor.id],
         undefined,
-        (text) => {
-          const narration = normalizePromptText(text);
-          return (
-            (narration.length >= 12 && privatePrompt.includes(narration)) ||
-            privateLines.some((line) => narration.includes(line))
-          );
-        },
+        createPromptExcerptDetector(prompt),
       );
       let lastFlush = 0;
       const flush = (): void => {

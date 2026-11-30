@@ -77,7 +77,7 @@ function projectSnapshot(
       typeof block.text !== "string"
     )
       continue;
-    if (block.kind === "tool" || (block.kind === "text" && block.privatePrompt !== true))
+    if (block.kind === "tool" || (block.kind === "text" && block.privatePrompt === false))
       eligible.push({ seq: block.seq, kind: block.kind, text: block.text });
   }
 

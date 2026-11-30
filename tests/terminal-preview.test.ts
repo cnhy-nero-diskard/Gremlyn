@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { activityPath, ActivityRecorder, opencodeLineMapper } from "../src/agent/activity.js";
+import { createPromptExcerptDetector } from "../src/agent/prompt.js";
 import {
   MAX_PREVIEW_SNAPSHOT_BYTES,
   PREVIEW_EVENT_LIMIT,
@@ -41,6 +42,7 @@ function block(seq: number, text: string, from = parent) {
     text,
     kind: "text",
     done: true,
+    privatePrompt: false,
     sessionId: from.sessionId,
     rootSessionId: from.sessionId,
     invocation: from.invocationOrdinal,
@@ -61,9 +63,13 @@ async function fixture(t: TestContext) {
 
 test("the snapshot reader keeps ordered, attributable and approved preview content only", async (t) => {
   const { dataDir, write } = await fixture(t);
-  const recorder = new ActivityRecorder(opencodeLineMapper, undefined, (text) =>
-    text.includes("fixture private review"),
+  const detectPromptExcerpt = createPromptExcerptDetector(
+    "Review instructions:\nThe internal migration deadline is December 15. Do not publish it.",
   );
+  const recorder = new ActivityRecorder(opencodeLineMapper, undefined, detectPromptExcerpt);
+  assert.equal(detectPromptExcerpt("December 15"), true);
+  assert.equal(detectPromptExcerpt("\x1b[2JEdited three unit tests."), true);
+  assert.equal(detectPromptExcerpt("Edited three unit tests."), false);
   const attribution = {
     sessionId: "ses_parent",
     rootSessionId: "ses_parent",
@@ -71,7 +77,7 @@ test("the snapshot reader keeps ordered, attributable and approved preview conte
     role: "parent",
   } as const;
   for (const part of [
-    { text: "fixture private review copied by the agent" },
+    { text: "I will proceed given that the INTERNAL migration\n deadline is December 15." },
     { text: "private user payload", role: "user" },
   ]) {
     recorder.push(JSON.stringify({ type: "text", sessionID: "ses_parent", part }), attribution);
@@ -108,6 +114,7 @@ test("the snapshot reader keeps ordered, attributable and approved preview conte
     block(10, "user: private prompt marker"),
     block(11, "OK\x1b[2J\x07 \x9d0;hidden title\x9c\x1bPskip graphic\x1b\\ safe"),
     block(12, "x".repeat(1_000)),
+    { ...block(13, "legacy unscreened narration"), privatePrompt: undefined },
   ]);
   const result = await readTerminalPreview(dataDir, parent, ["fixture-known"]);
   assert.equal(typeof result, "object");
@@ -120,7 +127,7 @@ test("the snapshot reader keeps ordered, attributable and approved preview conte
   const joined = result.events.map(({ line }) => line).join(" ");
   assert.doesNotMatch(
     joined,
-    /private|raw tool payload|fixture-known|fixture-assignment|sk-abcdefgh|abc:xyz|hidden title|skip graphic/,
+    /private|migration|December|unscreened|raw tool payload|fixture-known|fixture-assignment|sk-abcdefgh|abc:xyz|hidden title|skip graphic/i,
   );
   assert.match(joined, /OK safe/);
   assert.match(joined, /Secrets \[redacted\] password=\[redacted\]/);

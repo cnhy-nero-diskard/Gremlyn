@@ -720,6 +720,7 @@ test("the monitor keeps the selected attempt across resize, clears its peek on e
           text: `Run ${number} narration`,
           kind: "text",
           done: true,
+          privatePrompt: false,
           sessionId,
           rootSessionId: sessionId,
           invocation: ordinal,
