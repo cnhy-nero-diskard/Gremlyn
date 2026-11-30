@@ -220,6 +220,7 @@ export class TerminalPeek {
       return [];
     const visible = this.paused?.events ?? this.snapshot?.events ?? [];
     const status = this.paused === undefined ? "Following" : "Paused";
+    const lastEvent = visible.at(-1);
     const notices: string[] = [];
     if (session.role === "child") notices.push("Output unavailable");
     if (this.pauseGap) notices.push("Paused output evicted");
@@ -245,7 +246,7 @@ export class TerminalPeek {
     }
     if (this.snapshot?.truncated || visible.length > Math.min(PREVIEW_LINE_LIMIT, budget - 1))
       notices.push(session.role === "child" ? "History truncated" : "Output truncated");
-    const header = [status, ...notices].join(" | ");
+    const header = [lastEvent ? `${status} #${lastEvent.seq}` : status, ...notices].join(" | ");
     const limit = Math.min(PREVIEW_LINE_LIMIT, budget - 1);
     return [header, ...(limit > 0 ? visible.slice(-limit).map((event) => event.line) : [])];
   }

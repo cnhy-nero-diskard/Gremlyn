@@ -14,6 +14,7 @@ import {
   MAX_PREVIEW_SNAPSHOT_BYTES,
   PREVIEW_EVENT_LIMIT,
   PREVIEW_INTERVAL_MS,
+  PREVIEW_LINE_LIMIT,
   readTerminalPreview,
   TerminalPeek,
 } from "../src/terminal/preview.js";
@@ -133,10 +134,10 @@ test("missing, oversized, partial or reordered snapshots degrade and a reconnect
   };
 
   await write([block(1, "read"), block(2, "write")]);
-  assert.deepEqual(await refresh(0), ["Following", "Tool read", "Tool write"]);
+  assert.deepEqual(await refresh(0), ["Following #2", "Tool read", "Tool write"]);
   await writeFile(path, '{"blocks":[{"seq":1');
   assert.deepEqual(await refresh(1_000), [
-    "Following | Coverage gap",
+    "Following #2 | Coverage gap",
     "Tool read",
     "Tool write",
   ]);
@@ -148,7 +149,7 @@ test("missing, oversized, partial or reordered snapshots degrade and a reconnect
   assert.equal(await readTerminalPreview(dataDir, parent), "unavailable");
   await write([block(1, "read"), block(2, "write"), block(4, "bash")]);
   assert.deepEqual(await refresh(4_000), [
-    "Following | Coverage gap",
+    "Following #4 | Coverage gap",
     "Tool read",
     "Tool write",
     "Tool bash",
@@ -189,7 +190,7 @@ test("ambiguous dropped stream events leave a coverage gap for their invocation"
   peek.refresh(parent, 0);
   await trailingGap;
   await setImmediate();
-  assert.deepEqual(peek.lines(parent, 6), ["Following | Coverage gap", "Agent update"]);
+  assert.deepEqual(peek.lines(parent, 6), ["Following #1 | Coverage gap", "Agent update"]);
   push("Malformed payload", 42);
   push("Verified second output", parent.sessionId);
   const next = { ...parent, sessionId: "ses_retry", invocationOrdinal: parent.invocationOrdinal! + 1 };
@@ -209,6 +210,39 @@ test("ambiguous dropped stream events leave a coverage gap for their invocation"
   const retry = await readTerminalPreview(dataDir, next);
   if (typeof retry === "string") assert.fail(retry);
   assert.equal(retry.gap, false);
+});
+
+test("a full tail of identical events visibly advances while following and holds its position while paused", async (t) => {
+  const { dataDir, write } = await fixture(t);
+  let read: ReturnType<typeof readTerminalPreview> | undefined;
+  const peek = new TerminalPeek((session) => (read = readTerminalPreview(dataDir, session)));
+  const batchSize = PREVIEW_LINE_LIMIT + 1;
+  const events = Array.from({ length: batchSize * 3 }, (_, index) => ({
+    ...block(index + 1, "Private narration"),
+    kind: "text",
+  }));
+  const tail = Array<string>(PREVIEW_LINE_LIMIT).fill("Agent update");
+  const budget = PREVIEW_LINE_LIMIT + 1;
+  const refresh = async (batch: number) => {
+    await write(events.slice(0, batch * batchSize));
+    peek.refresh(parent, batch * PREVIEW_INTERVAL_MS);
+    await read;
+    await setImmediate();
+    return peek.lines(parent, budget);
+  };
+
+  peek.select(parent);
+  assert.deepEqual(await refresh(1), [`Following #${batchSize} | Output truncated`, ...tail]);
+  assert.deepEqual(await refresh(2), [`Following #${batchSize * 2} | Output truncated`, ...tail]);
+  peek.toggleFollow();
+  const paused = peek.lines(parent, budget);
+  assert.deepEqual(paused, [`Paused #${batchSize * 2} | Output truncated`, ...tail]);
+  assert.deepEqual(await refresh(3), paused);
+  peek.toggleFollow();
+  assert.deepEqual(peek.lines(parent, budget), [
+    `Following #${batchSize * 3} | Output truncated`,
+    ...tail,
+  ]);
 });
 
 test("pause pins the selected tail, reports eviction and resumes without replay across sessions", async (t) => {
@@ -235,17 +269,17 @@ test("pause pins the selected tail, reports eviction and resumes without replay 
   await refresh(parent, 0);
   assert.equal(reads, 0, "collapsed peeks make no reads");
   peek.select(parent);
-  assert.deepEqual(await refresh(parent, 0), ["Following", ...pinned]);
+  assert.deepEqual(await refresh(parent, 0), ["Following #3", ...pinned]);
   peek.toggleFollow();
   await write(burst.slice(0, 4));
   await refresh(parent, 5);
   assert.equal(reads, 1, "keypresses cannot exceed the read cadence");
-  assert.deepEqual(await refresh(parent, PREVIEW_INTERVAL_MS), ["Paused", ...pinned]);
+  assert.deepEqual(await refresh(parent, PREVIEW_INTERVAL_MS), ["Paused #3", ...pinned]);
 
   for (const evictedCount of [1, 2]) {
     await write(burst.slice(0, PREVIEW_EVENT_LIMIT + evictedCount));
     const partial = await refresh(parent, (evictedCount + 1) * PREVIEW_INTERVAL_MS);
-    assert.equal(partial[0], "Paused | Output truncated");
+    assert.equal(partial[0], "Paused #3 | Output truncated");
     assert.deepEqual(partial.slice(1), pinned);
   }
   await write(burst);
@@ -259,7 +293,7 @@ test("pause pins the selected tail, reports eviction and resumes without replay 
   peek.select(other);
   assert.deepEqual(peek.lines(parent, 6), []);
   assert.deepEqual(await refresh(other, 5 * PREVIEW_INTERVAL_MS), [
-    "Following",
+    "Following #1",
     "Tool webfetch",
   ]);
   peek.select();
@@ -293,7 +327,7 @@ test("a pending snapshot read is coalesced across refreshes and discarded after 
   await pending;
   await setImmediate();
   assert.deepEqual(reads, [parent.key, other.key]);
-  assert.deepEqual(peek.lines(other, 6), ["Following", "Tool test"]);
+  assert.deepEqual(peek.lines(other, 6), ["Following #1", "Tool test"]);
 });
 
 test("changing attribution discards stale preview data even when the selection key stays the same", async () => {
@@ -308,7 +342,7 @@ test("changing attribution discards stale preview data even when the selection k
   peek.select(parent);
   peek.refresh(parent, 0);
   await setImmediate();
-  assert.deepEqual(peek.lines(parent, 6), ["Following", "Formerly verified output"]);
+  assert.deepEqual(peek.lines(parent, 6), ["Following #1", "Formerly verified output"]);
 
   peek.select(unverified);
   assert.equal(peek.open, true);
