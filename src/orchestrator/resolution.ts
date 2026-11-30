@@ -95,6 +95,7 @@ import { reportAttemptOutcome } from "../publish/report.js";
 import { JobStore, type AttemptRow, type CapturedOpenCodeSelection } from "../store/jobs.js";
 import {
   attemptDataDirFor,
+  hasRecoveredAttempt,
   isAttemptQuarantined,
   quarantineRecordsForWorkspace,
   workspaceHasUnresolvedAttemptOwnership,
@@ -194,13 +195,9 @@ function samePath(left: string, right: string): boolean {
  * work it cannot vouch for, and work it *can* vouch for is exactly what these
  * cases are.
  *
- * Two shapes qualify. A run that stopped abruptly rather than completing its own
- * cleanup — interrupted, cancelled, timed out, or the agent process exiting
- * nonzero mid-run. And a run that finished cleanly but was blocked at publication
- * because its validation commands failed: its edits are intact and fixing them is
- * precisely what the retry is for. Without that second case every retry of a
- * validation failure dies at `workspace-dirty` before an agent launches, and the
- * only way forward is to throw the work away by hand.
+ * An interrupted, cancelled, timed-out, or nonzero run can leave resumable
+ * edits. So can an OpenCode run after startup recovery proves its tree is
+ * quiescent, or a run whose validation failed before it could publish.
  *
  * No other publication block is admitted. `no-changes` retained nothing;
  * `head-changed` fails the head guard below anyway and its edits were made
@@ -221,12 +218,12 @@ function samePath(left: string, right: string): boolean {
  * needing to be admitted as a dirty-workspace resume.
  */
 function canResumeRetainedWorkspace(
-  attempt: AttemptRow | undefined,
+  attempt: AttemptRow,
   workspaceRoot: string,
   prNumber: number,
   dataDir: string,
+  db: Database.Database,
 ): boolean {
-  if (!attempt) return false;
   // A managed attempt that start-up recovery could not prove quiescent for is
   // quarantined: its workspace may still hold generated agent files (private
   // instructions) and a later run must never resume over them. Its durable
@@ -240,7 +237,9 @@ function canResumeRetainedWorkspace(
   if (attempt.outcome !== "failed") return false;
   if (attempt.failure_stage === "running") {
     return (
-      attempt.failure_reason === "agent-timeout" || attempt.failure_reason === "agent-nonzero-exit"
+      attempt.failure_reason === "agent-timeout" ||
+      attempt.failure_reason === "agent-nonzero-exit" ||
+      (attempt.failure_reason === "managed-child-unsettled" && hasRecoveredAttempt(db, attempt.id))
     );
   }
   return attempt.failure_stage === "publishing" && attempt.failure_reason === "validation-failed";
@@ -267,12 +266,13 @@ function retainedWorkspaceAttempt(
   workspaceRoot: string,
   prNumber: number,
   dataDir: string,
+  db: Database.Database,
 ): AttemptRow | undefined {
   for (let index = attempts.length - 1; index >= 0; index -= 1) {
     const attempt = attempts[index];
     if (!attempt) continue;
     if (!attempt.workspace_path) continue;
-    return canResumeRetainedWorkspace(attempt, workspaceRoot, prNumber, dataDir)
+    return canResumeRetainedWorkspace(attempt, workspaceRoot, prNumber, dataDir, db)
       ? attempt
       : undefined;
   }
@@ -581,6 +581,7 @@ export class ResolutionOrchestrator {
       repository.workspaceRoot,
       job.pr_number,
       this.options.dataDir,
+      this.options.db,
     );
     const attempt = this.jobs.retryJob({
       jobId,
@@ -597,16 +598,11 @@ export class ResolutionOrchestrator {
       job.comment_id,
       repository.model,
       { name: job.command },
-      canResumeRetainedWorkspace(
-        priorAttempt,
-        repository.workspaceRoot,
-        job.pr_number,
-        this.options.dataDir,
-      )
+      priorAttempt !== undefined
         ? {
-            attemptId: priorAttempt!.id,
-            workspacePath: priorAttempt!.workspace_path!,
-            headSha: priorAttempt!.head_sha_at_prepare!,
+            attemptId: priorAttempt.id,
+            workspacePath: priorAttempt.workspace_path!,
+            headSha: priorAttempt.head_sha_at_prepare!,
           }
         : undefined,
     );
