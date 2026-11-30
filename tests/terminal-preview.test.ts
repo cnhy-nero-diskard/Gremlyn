@@ -22,6 +22,7 @@ import type { TerminalSession } from "../src/terminal/projection.js";
 const parent: TerminalSession = {
   key: "active-parent",
   reference: "abc1234567",
+  jobId: 2,
   attemptId: 2,
   invocationOrdinal: 3,
   sessionId: "ses_parent",
@@ -37,7 +38,7 @@ const parent: TerminalSession = {
   cancellationRequested: false,
 };
 
-const other = { ...parent, key: "second-parent", attemptId: 3, sessionId: "ses_second" };
+const other = { ...parent, key: "second-parent", jobId: 3, attemptId: 3, sessionId: "ses_second" };
 
 function block(seq: number, text: string, from = parent) {
   return {

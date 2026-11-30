@@ -26,7 +26,7 @@ Show attributable primary updates using a fixed activity label alongside allowli
 
 ### Use the current terminal controller and input path
 
-Keep one anchored display with bounded session rows and an overflow count. Use Tab to move selection, Enter to open or close the peek, and Space to toggle follow, with help visible alongside the existing sound controls. Keep the selected key stable across refreshes. When the session leaves the active set, clear its live state and select an available row without replaying the prior tail. On narrow layouts, favor the daemon/job status and selected session over expanding the peek beyond the display budget.
+Keep one anchored display with bounded job and session windows and an overflow count. Shift the windows to keep the selected session and its next Tab target reachable. Use Tab to move selection, Enter to open or close the peek, and Space to toggle follow, with help visible alongside the existing sound controls. Keep the selected key stable across refreshes. When the session leaves the active set, clear its live state and select an available row without replaying the prior tail. On narrow layouts, favor the daemon/job status and selected session over expanding the peek beyond the display budget.
 
 Use the current capability checks for ANSI, no-color, input availability and non-interactive modes. Preserve the renderer's coalescing and backpressure behavior and the input teardown path. A missing or unreadable preview can degrade to an unavailable pane without degrading the whole dashboard.
 

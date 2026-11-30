@@ -509,7 +509,7 @@ export class TerminalPresentation {
   private helpVisible = false;
   private pendingReason: string | undefined;
   private observe: (() => void) | undefined;
-  private refresh: (() => void) | undefined;
+  private refresh: ((wrapSelection?: boolean) => void) | undefined;
   private readonly streamError = (): void => {
     this.degrade();
   };
@@ -588,7 +588,9 @@ export class TerminalPresentation {
       return;
     if (action === "next") {
       const index = this.sessions.findIndex((session) => session.key === this.selected?.key);
-      this.selected = this.sessions[index + 1] ?? this.sessions[0];
+      this.selected = this.sessions[index + 1];
+      this.refresh?.(this.selected === undefined);
+      return;
     } else if (action === "peek") {
       this.peek?.select(this.peek.open ? undefined : this.selected);
     } else {
@@ -651,7 +653,7 @@ export class TerminalPresentation {
           : readTerminalPreview(dataDir, session),
       );
     this.observe = observe;
-    const refresh = (): void => {
+    const refresh = (wrapSelection = false): void => {
       if (this.stopped) return;
       try {
         this.observe?.();
@@ -676,7 +678,7 @@ export class TerminalPresentation {
             ? snapshot.rows.flatMap(jobSessions)
             : [];
         const selected = this.sessions.find((session) => session.key === this.selected?.key);
-        if (selected === undefined) {
+        if (selected === undefined && !wrapSelection) {
           this.peek?.select();
         }
         this.selected = selected ?? this.sessions[0];

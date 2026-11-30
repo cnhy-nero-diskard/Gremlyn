@@ -65,6 +65,7 @@ export interface TerminalJobRow {
 export interface TerminalSession {
   key: string;
   reference: string;
+  jobId: number;
   attemptId: number;
   invocationOrdinal: number | null;
   sessionId: string | null;
@@ -140,7 +141,10 @@ export interface TerminalSnapshotOptions {
   /** Runtime configuration ids; omit only when projecting the entire durable registry. */
   configuredRepositoryIds?: readonly number[];
   activity?: ReadonlyMap<number, TerminalActivity>;
-  selectedSession?: Pick<TerminalSession, "role" | "attemptId" | "invocationOrdinal" | "sessionId">;
+  selectedSession?: Pick<
+    TerminalSession,
+    "role" | "jobId" | "attemptId" | "invocationOrdinal" | "sessionId"
+  >;
 }
 
 export interface TerminalActivity {
@@ -161,6 +165,7 @@ export const MAX_TERMINAL_ROW_LIMIT = 500;
 /** Active lifecycle stages, ordered only as a set for counting and lane selection. */
 const WORKFLOW_STAGES = ["preparing", "running", "validating", "publishing", "reporting"];
 const ACTIVE_STATUS_SQL = `('${WORKFLOW_STAGES.join("', '")}')`;
+const ACTIVE_LANE_SQL = `jobs.status IN ${ACTIVE_STATUS_SQL}`;
 /** Terminal lifecycle stages. */
 const TERMINAL_STATUS_SQL = "('succeeded', 'failed', 'cancelled', 'interrupted')";
 
@@ -314,16 +319,15 @@ interface JobLaneRow {
 }
 
 /**
- * The shared lane projection. `whereClause` and `orderDirection` are built only
- * from module constants, never from caller input, so the statement stays a
- * fixed whitelist. Each lane is individually `LIMIT`-bounded so a large backlog
- * can never materialize unbounded rows.
+ * The shared lane projection. `whereClause` and `orderDirection` come from
+ * module constants, and cursor values are bound. Each read is `LIMIT`-bounded.
  */
 function readLane(
   db: Database.Database,
   whereClause: string,
   orderDirection: "ASC" | "DESC",
   limit: number,
+  cursor?: number,
 ): JobLaneRow[] {
   return db
     .prepare(
@@ -351,7 +355,37 @@ function readLane(
        END
        ORDER BY lane.id ${orderDirection}`,
     )
-    .all(limit) as JobLaneRow[];
+    .all(...(cursor === undefined ? [] : [cursor]), limit) as JobLaneRow[];
+}
+
+function readActiveLane(
+  db: Database.Database,
+  limit: number,
+  selection?: Pick<TerminalSession, "jobId" | "attemptId">,
+): JobLaneRow[] {
+  if (selection !== undefined) {
+    const { jobId, attemptId } = selection;
+    const newer = readLane(db, `${ACTIVE_LANE_SQL} AND jobs.id >= ?`, "ASC", limit, jobId);
+    if (newer[0]?.id === jobId && newer[0].current_attempt_id === attemptId) {
+      // Seek from the selected job and reserve space for its next older neighbor.
+      const olderLimit = Math.min(limit - 1, Math.max(1, limit - newer.length));
+      const older = readLane(db, `${ACTIVE_LANE_SQL} AND jobs.id < ?`, "DESC", olderLimit, jobId);
+      if (older.length > 0 && older.every((row) => row.current_attempt_id == null)) {
+        const [nextSelectable] = readLane(
+          db,
+          `${ACTIVE_LANE_SQL} AND jobs.id < ? AND jobs.current_attempt > 0 AND EXISTS (
+            SELECT 1 FROM attempts WHERE job_id = jobs.id AND attempt_number = jobs.current_attempt
+          )`,
+          "DESC",
+          1,
+          jobId,
+        );
+        if (nextSelectable !== undefined) older[older.length - 1] = nextSelectable;
+      }
+      return [...newer.slice(0, limit - older.length).reverse(), ...older];
+    }
+  }
+  return readLane(db, ACTIVE_LANE_SQL, "DESC", limit);
 }
 
 type InvocationEvidence = Pick<
@@ -550,6 +584,7 @@ function projectSession(
   return {
     key,
     reference: sessionId !== null ? reference : ordinal === null ? "unknown" : `inv ${ordinal}`,
+    jobId: job.id,
     attemptId,
     invocationOrdinal: ordinal,
     sessionId,
@@ -689,7 +724,12 @@ export function readTerminalSnapshot(
     )
     .get() as { active: number; queued: number; recent: number };
 
-  const activeRows = readLane(db, `jobs.status IN ${ACTIVE_STATUS_SQL}`, "DESC", rowLimit);
+  const activeCount = Number(jobCounts.active);
+  const activeRows = readActiveLane(
+    db,
+    rowLimit,
+    activeCount > rowLimit ? options.selectedSession : undefined,
+  );
   const queuedRows = readLane(db, `jobs.status = 'queued'`, "ASC", rowLimit - activeRows.length);
   const latestRow = readLatestCompletion(db);
 
@@ -730,7 +770,6 @@ export function readTerminalSnapshot(
       ? null
       : toTerminalRow(redact, latestRow, labels[labels.length - 1] ?? "", "recent", nowMs);
 
-  const activeCount = Number(jobCounts.active);
   const queuedCount = Number(jobCounts.queued);
   const recentCount = Number(jobCounts.recent);
   const currentCount = activeCount + queuedCount;

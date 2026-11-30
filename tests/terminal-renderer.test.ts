@@ -9,7 +9,11 @@ import { writeActivity } from "../src/agent/activity.js";
 import { AnchoredRenderer } from "../src/terminal/renderer.js";
 import { TerminalPresentation, snapshotLines } from "../src/terminal/controller.js";
 import { DEFAULT_TERMINAL_OPTIONS } from "../src/terminal/options.js";
-import { readTerminalSnapshot, type TerminalSnapshot } from "../src/terminal/projection.js";
+import {
+  DEFAULT_TERMINAL_ROW_LIMIT,
+  readTerminalSnapshot,
+  type TerminalSnapshot,
+} from "../src/terminal/projection.js";
 import { Store } from "../src/store/db.js";
 import { JobStore } from "../src/store/jobs.js";
 import { recordDelegationObservation } from "../src/store/delegation-observations.js";
@@ -846,6 +850,126 @@ test("the monitor keeps its selected session and peek across identity, layout an
   presentation.setSoundControlAvailable(false);
   presentation.setSoundControlAvailable(true);
   assert.doesNotMatch(stream.output.slice(beforeExit).join(""), /Following|Paused|Tool read/);
+});
+
+test("Tab reaches active jobs beyond the display window and keeps an open peek when a newer job starts", async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "gremlyn-terminal-job-window-"));
+  const store = new Store({ dataDir, file: ":memory:" });
+  const stream = new FakeStream();
+  stream.rows = 32;
+  const jobs = new JobStore(store.db);
+  let now = Date.now();
+  const presentation = new TerminalPresentation(
+    { ...DEFAULT_TERMINAL_OPTIONS, presentation: "terminal", noColor: true },
+    stream,
+    { TERM: "xterm" },
+    [],
+    () => now,
+  );
+  t.after(() => {
+    presentation.dispose();
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  const repoId = Number(
+    store.db
+      .prepare(
+        `INSERT INTO repositories (owner, name, source_path, workspace_root, agent, model, provider, effort)
+         VALUES ('acme', 'widgets', 'source', 'workspaces', 'opencode', 'default', 'default', 'high')`,
+      )
+      .run().lastInsertRowid,
+  );
+  const startJob = (prNumber: number) => {
+    const { jobId } = jobs.createJob({
+      repoId,
+      prNumber,
+      commentId: prNumber,
+      command: "RESOLVE",
+      authorLogin: "fixture",
+      observedAt: new Date(now).toISOString(),
+    });
+    const { attemptId } = jobs.createAttempt({
+      jobId,
+      agent: "opencode",
+      model: "default",
+      provider: "default",
+      effort: "high",
+    });
+    jobs.setStatus(jobId, "preparing", attemptId);
+    jobs.setStatus(jobId, "running", attemptId);
+    const { invocationId } = jobs.journalOpenCodeInvocation({ attemptId, requestedSource: "default" });
+    jobs.recordOpenCodeInvocationLaunch({
+      invocationId,
+      parentSessionId: `ses_job_${prNumber}`,
+      actualModel: "fixture/model",
+    });
+  };
+  const limit = DEFAULT_TERMINAL_ROW_LIMIT;
+  const snapshot = (rowLimit = limit) =>
+    readTerminalSnapshot(store.db, {
+      now,
+      pollIntervalSec: 60,
+      readiness: "ready",
+      secrets: [],
+      rowLimit,
+    });
+  const tab = () => {
+    const before = stream.output.length;
+    now += 250;
+    presentation.controlMonitor("next");
+    return stream.output.slice(before).join("");
+  };
+
+  for (let pr = 1; pr <= limit; pr++) startJob(pr);
+  const oldest = snapshot().rows.at(-1)?.primary;
+  assert.ok(oldest?.sessionId && oldest.invocationOrdinal);
+  const at = new Date(now).toISOString();
+  writeActivity(dataDir, oldest.attemptId, {
+    updatedAt: at,
+    toolCalls: 1,
+    iterations: 0,
+    usage: null,
+    blocks: [
+      {
+        seq: 1,
+        at,
+        kind: "tool",
+        text: "read",
+        done: true,
+        role: "parent",
+        sessionId: oldest.sessionId,
+        rootSessionId: oldest.sessionId,
+        invocation: oldest.invocationOrdinal,
+      },
+    ],
+  });
+  presentation.attach(store.db, 60, undefined, [repoId], dataDir);
+  presentation.setSoundControlAvailable(true);
+  for (let index = 1; index < limit; index++) tab();
+  now += 250;
+  presentation.controlMonitor("peek");
+  const offset = now - Date.now();
+  await waitFor(
+    () => {
+      now = Date.now() + offset;
+      return stream.output.join("").includes("Tool read");
+    },
+    { label: "oldest job's open peek" },
+  );
+
+  startJob(limit + 1);
+  assert.equal(snapshot().rows.length, limit);
+  assert.equal(snapshot().overflow, 1);
+  assert.ok(snapshot().rows.every((row) => row.pr !== 1));
+  const beforeRefresh = stream.output.length;
+  now += 250;
+  presentation.controlMonitor("follow");
+  assert.match(stream.output.slice(beforeRefresh).join(""), /Paused/);
+
+  for (const job of snapshot(limit + 1).rows) {
+    assert.ok(job.primary);
+    assert.match(tab(), new RegExp(`> Parent ${job.primary.reference}`), `Tab selects PR #${job.pr}`);
+  }
 });
 
 test("help keeps the detail command and help/quit controls visible at short physical heights", () => {
