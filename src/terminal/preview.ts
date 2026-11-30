@@ -2,7 +2,10 @@ import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import type Database from "better-sqlite3";
 import { ACTIVITY_BLOCK_LIMIT, activityPath, activityToolLabel } from "../agent/activity.js";
-import { readDelegationTransitions } from "../store/delegation-observations.js";
+import {
+  readDelegationSession,
+  readDelegationTransitions,
+} from "../store/delegation-observations.js";
 import type { TerminalSession } from "./projection.js";
 
 // Bound allocation and parsing even when the file grows between stat and read.
@@ -114,12 +117,14 @@ export function readTerminalChildLifecycle(
   db: Database.Database,
   session: TerminalSession,
 ): PreviewRead {
-  if (session.role !== "child" || session.sessionId === null || session.invocationOrdinal === null)
-    return "unavailable";
+  const { attemptId, invocationOrdinal, sessionId } = session;
+  if (session.role !== "child" || sessionId === null || invocationOrdinal === null) return "unavailable";
+  const { node, coverage } = readDelegationSession(db, attemptId, invocationOrdinal, sessionId);
+  const historyPartial = node?.historyPartial === true || coverage?.historyPartial === true;
   const transitions = readDelegationTransitions(db, {
-    attemptId: session.attemptId,
-    invocationOrdinal: session.invocationOrdinal,
-    sessionId: session.sessionId,
+    attemptId,
+    invocationOrdinal,
+    sessionId,
     limit: PREVIEW_EVENT_LIMIT + 1,
   });
   const events = transitions.slice(-PREVIEW_EVENT_LIMIT).map((transition) => {
@@ -131,12 +136,23 @@ export function readTerminalChildLifecycle(
     const cancellation = transition.cancellationRequested ? " | cancel requested" : "";
     return { seq: transition.id, line: `Observed ${state}${cancellation}` };
   });
+  // The invocation watermark distinguishes a fully evicted child tail from an older read.
+  let lastSeq = events.at(-1)?.seq ?? 0;
+  if (lastSeq === 0 && historyPartial) {
+    const [latest] = readDelegationTransitions(db, { attemptId, invocationOrdinal, limit: 1 });
+    lastSeq = latest?.id ?? 0;
+  }
   return {
     events,
-    firstSeq: events[0]?.seq ?? 0,
-    lastSeq: events.at(-1)?.seq ?? 0,
-    truncated: transitions.length > PREVIEW_EVENT_LIMIT,
-    gap: false,
+    firstSeq: events[0]?.seq ?? lastSeq,
+    lastSeq,
+    truncated: historyPartial || transitions.length > PREVIEW_EVENT_LIMIT,
+    gap:
+      coverage !== null &&
+      (coverage.transportState !== "ok" ||
+        coverage.gapCount > 0 ||
+        coverage.truncated ||
+        coverage.nodeLimitReached),
   };
 }
 

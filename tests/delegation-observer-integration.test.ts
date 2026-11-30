@@ -40,8 +40,11 @@ import { FixtureGitHubClient } from "../src/github/fixture.js";
 import { createDefaultCommandRegistry } from "../src/ingest/commands.js";
 import { Logger } from "../src/log/logger.js";
 import { Store } from "../src/store/db.js";
+import { reportDelegationGap } from "../src/store/delegation-observations.js";
 import { syncRepositories } from "../src/runtime/repositories.js";
 import {
+  PREVIEW_EVENT_LIMIT,
+  PREVIEW_INTERVAL_MS,
   readTerminalChildLifecycle,
   readTerminalPreview,
   TerminalPeek,
@@ -652,7 +655,7 @@ test("a quiet agent's last event reaches the terminal before the executor exits"
   }
 });
 
-test("the terminal shows independently observed child lifecycle when only the real parent stream has output", async () => {
+test("the terminal shows independently observed child lifecycle and known history loss", async () => {
   const data = await setup({
     steps: [{ sessionId: "ses_root_1", exitCode: 0, edit: { "resolved.txt": "ok\n" } }],
     retries: 1,
@@ -698,13 +701,58 @@ test("the terminal shows independently observed child lifecycle when only the re
     const peek = new TerminalPeek(async (session) =>
       readTerminalChildLifecycle(data.store.db, session),
     );
+    const previewAt = Date.now();
     peek.select(child);
-    peek.refresh(child, Date.now());
+    peek.refresh(child, previewAt);
     await setImmediate();
     const preview = peek.lines(child, 6).join("\n");
     assert.match(preview, /Output unavailable/);
     assert.match(preview, /Observed running/);
     assert.doesNotMatch(preview, /Agent update|Parent stream only|ses_child/);
+
+    data.store.db
+      .prepare(
+        `UPDATE delegation_invocation_coverage SET history_partial = 1
+         WHERE attempt_id = ? AND invocation_ordinal = ?`,
+      )
+      .run(child.attemptId, child.invocationOrdinal);
+    const fresh = current()?.children?.find((session) => session.key === child.key);
+    assert.ok(fresh);
+    assert.equal(fresh.telemetry, "fresh");
+    const partial = readTerminalChildLifecycle(data.store.db, fresh);
+    if (typeof partial === "string") assert.fail(partial);
+    assert.ok(partial.events.length > 0 && partial.events.length < PREVIEW_EVENT_LIMIT);
+    peek.refresh(fresh, previewAt + PREVIEW_INTERVAL_MS);
+    await setImmediate();
+    const history = peek.lines(fresh, 6).join("\n");
+    assert.match(history, /History truncated/);
+    assert.match(history, /Observed running/);
+    assert.doesNotMatch(history, /Coverage gap/);
+
+    data.store.db
+      .prepare(
+        `DELETE FROM delegation_observation_transitions
+         WHERE attempt_id = ? AND invocation_ordinal = ? AND session_id = ?`,
+      )
+      .run(child.attemptId, child.invocationOrdinal, child.sessionId);
+    peek.refresh(fresh, previewAt + PREVIEW_INTERVAL_MS * 2);
+    await setImmediate();
+    const evicted = peek.lines(fresh, 6).join("\n");
+    assert.match(evicted, /History truncated/);
+    assert.doesNotMatch(evicted, /Observed running|Coverage gap/);
+
+    assert.ok(
+      reportDelegationGap(data.store.db, {
+        attemptId: child.attemptId,
+        invocationOrdinal: child.invocationOrdinal,
+        signature: "fixture-gap",
+        detail: "Fixture observation gap",
+        at: new Date().toISOString(),
+      }).ok,
+    );
+    const gapped = readTerminalChildLifecycle(data.store.db, fresh);
+    if (typeof gapped === "string") assert.fail(gapped);
+    assert.equal(gapped.gap, true);
   } finally {
     data.releaseRun();
     await data.queued.completed;
