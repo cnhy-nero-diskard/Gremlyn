@@ -9,15 +9,36 @@ schema: spec-driven
 #     We use conventional commits
 #     Domain: e-commerce platform
 
-# Per-artifact rules (optional)
-# Add custom rules for specific artifacts.
-# Example:
-#   rules:
-#     proposal:
-#       - Keep proposals under 500 words
-#       - Always include a "Non-goals" section
-#     tasks:
-#       - Break tasks into chunks of max 2 hours
+rules:
+  proposal:
+    - >-
+      For each new change, generate a distinct lowercase kebab-case folder ID before scaffolding.
+      Use [issueNNN-][series-order-]<type>-<topic>-<release-impact>, omitting optional prefixes
+      that do not apply. Give each change its own <type>-<topic>, even within a series.
+    - >-
+      Choose the type by primary intent. Use fix for a bug, refactor for internal restructuring,
+      enhancement for an improvement to existing functionality, feature for new functionality,
+      perf for performance, security for security work, docs for documentation, test for tests,
+      build for build tooling, ci for CI workflows, deps for dependency changes, or chore for other
+      maintenance. Use a short kebab-case topic that describes the work.
+    - >-
+      For issue-derived changes, put issueNNN first, using the primary GitHub issue number padded
+      with leading zeros to at least three digits. Link the source issue in the proposal.
+    - >-
+      Only for linked changes in a series, choose a short, unique lower camelCase identifier such
+      as syncCore. Use its lowercase form and the one-based implementation order in each folder
+      ID (for example, synccore-2). Record the shared identifier as lower camelCase in each linked
+      proposal and list prerequisite changes by their exact folder IDs.
+    - >-
+      End the ID with the estimated release impact. Use patch for a compatible fix or maintenance,
+      minor for compatible new functionality or deprecation, and major for a breaking change.
+    - >-
+      Keep existing change IDs and capability spec paths. Apply this convention to new change
+      folders only.
+    - >-
+      Examples include fix-sync-retry-patch, issue042-fix-session-restore-patch,
+      synccore-1-refactor-retry-policy-patch, synccore-2-enhancement-retry-controls-minor,
+      and issue1234-synccore-3-feature-replace-sync-api-major.
 
 # Per-operation guidance (optional)
 # Add advisory guidance for how apply and archive work should be conducted.
