@@ -57,8 +57,6 @@ export interface ActivityBlock {
   text: string;
   /** Set once the agent closes the block; an open block is still growing. */
   done: boolean;
-  /** Whether narration was withheld by prompt screening. Absent means unscreened. */
-  privatePrompt?: boolean;
   /** Verified attribution, present only after observer verification. */
   sessionId?: string;
   rootSessionId?: string;
@@ -696,7 +694,6 @@ export class ActivityRecorder implements ActivityMapperContext {
   constructor(
     private readonly mapper: ActivityLineMapper = clineLineMapper,
     sessionReader?: ActivityLineSessionReader,
-    private readonly isPrivatePrompt?: (text: string) => boolean,
   ) {
     this.sessionReader = sessionReader ?? lineSessionReaderFor(mapper);
   }
@@ -799,18 +796,12 @@ export class ActivityRecorder implements ActivityMapperContext {
   }
 
   pushClosedBlock(kind: ActivityKind, at: string, text: string): void {
-    const bounded = clamp(text);
-    const privatePrompt =
-      kind === "text" && this.attributed.sessionId !== undefined && this.isPrivatePrompt
-        ? text.length > MAX_BLOCK_CHARS || this.isPrivatePrompt(text)
-        : undefined;
     this.blocks.push({
       seq: ++this.seq,
       kind,
       at,
-      text: bounded,
+      text: clamp(text),
       done: true,
-      ...(privatePrompt === undefined ? {} : { privatePrompt }),
       ...this.attributionFields(),
     });
     this.trimBlocks();

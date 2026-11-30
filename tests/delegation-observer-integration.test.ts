@@ -634,7 +634,6 @@ test("the terminal shows independently observed child lifecycle when only the re
           kind: "text",
           text: "Parent stream only",
           done: true,
-          privatePrompt: false,
           role: "parent",
           sessionId: primary.sessionId!,
           rootSessionId: primary.sessionId!,
@@ -651,7 +650,7 @@ test("the terminal shows independently observed child lifecycle when only the re
     const preview = peek.lines(child, 6).join("\n");
     assert.match(preview, /Output unavailable/);
     assert.match(preview, /Observed running/);
-    assert.doesNotMatch(preview, /Parent stream only|ses_child/);
+    assert.doesNotMatch(preview, /Agent update|Parent stream only|ses_child/);
   } finally {
     data.releaseRun();
     await data.queued.completed;

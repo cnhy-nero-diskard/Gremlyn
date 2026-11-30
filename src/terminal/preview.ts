@@ -1,21 +1,14 @@
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import type Database from "better-sqlite3";
-import {
-  ACTIVITY_BLOCK_LIMIT,
-  activityPath,
-  activityToolLabel,
-  redactCredentials,
-} from "../agent/activity.js";
-import { createRedactor } from "../log/redact.js";
+import { ACTIVITY_BLOCK_LIMIT, activityPath, activityToolLabel } from "../agent/activity.js";
 import { readDelegationTransitions } from "../store/delegation-observations.js";
-import { sanitizeTerminalText, type TerminalSession } from "./projection.js";
+import type { TerminalSession } from "./projection.js";
 
 // Bound allocation and parsing even when the file grows between stat and read.
 export const MAX_PREVIEW_SNAPSHOT_BYTES = 8 * 1024 * 1024;
 export const PREVIEW_EVENT_LIMIT = 32;
 export const PREVIEW_LINE_LIMIT = 5;
-export const PREVIEW_LINE_WIDTH = 200;
 export const PREVIEW_INTERVAL_MS = 1_000;
 
 interface PreviewEvent {
@@ -33,28 +26,17 @@ interface PreviewSnapshot {
 
 type PreviewRead = PreviewSnapshot | "unavailable" | "oversized";
 
-const PRIVATE_TEXT =
-  /(?:^|[\r\n])\s*(?:(?:system|developer|user|prompt)\s*:|repository-specific instructions:)|\[(?:BEGIN UNTRUSTED REVIEW CONTEXT|ORCHESTRATOR-AUTHORED)|-----BEGIN [A-Z ]*PRIVATE KEY-----/iu;
-const CREDENTIAL_VALUE =
-  /\b((?:[a-z0-9_]*[_-])?(?:api[_-]?key|access[_-]?token|client[_-]?secret|password|token|secret)\b["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)|\b(Basic\s+)[A-Za-z0-9+/=]{8,}/gi;
-const URL_CREDENTIAL = /(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@]+:[^\s/@]+@/gi;
-
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function projectSnapshot(
-  value: unknown,
-  session: TerminalSession,
-  secrets: readonly string[],
-): PreviewRead {
+function projectSnapshot(value: unknown, session: TerminalSession): PreviewRead {
   if (!record(value) || !Array.isArray(value.blocks)) return "unavailable";
   if (value.blocks.length > ACTIVITY_BLOCK_LIMIT) return "oversized";
-  const redact = createRedactor(secrets);
   let firstSeq = 0;
   let lastSeq = 0;
   let gap = value.streamGapInvocation === session.invocationOrdinal;
-  const eligible: { seq: number; kind: "tool" | "text"; text: string }[] = [];
+  const eligible: PreviewEvent[] = [];
   for (const block of value.blocks as unknown[]) {
     if (
       !record(block) ||
@@ -77,36 +59,25 @@ function projectSnapshot(
       typeof block.text !== "string"
     )
       continue;
-    if (block.kind === "tool" || (block.kind === "text" && block.privatePrompt === false))
-      eligible.push({ seq: block.seq, kind: block.kind, text: block.text });
+    // Narration can repeat short private values or paraphrase the prompt.
+    if (block.kind === "text") eligible.push({ seq: block.seq, line: "Agent update" });
+    if (block.kind === "tool")
+      eligible.push({ seq: block.seq, line: activityToolLabel(block.text) });
   }
 
-  let truncated = firstSeq > 1 || eligible.length > PREVIEW_EVENT_LIMIT;
-  const events: PreviewEvent[] = [];
-  for (const { seq, kind, text } of eligible.slice(-PREVIEW_EVENT_LIMIT)) {
-    if (kind === "tool") {
-      events.push({ seq, line: activityToolLabel(text) });
-      continue;
-    }
-    if (PRIVATE_TEXT.test(text)) continue;
-    const clean = sanitizeTerminalText(redact(text), MAX_PREVIEW_SNAPSHOT_BYTES);
-    if (PRIVATE_TEXT.test(clean)) continue;
-    const safe = redactCredentials(redact(clean))
-      .replace(CREDENTIAL_VALUE, "$1$2[redacted]")
-      .replace(URL_CREDENTIAL, "$1[redacted]@");
-    const clipped = safe.length > PREVIEW_LINE_WIDTH;
-    truncated ||= clipped;
-    if (safe)
-      events.push({ seq, line: clipped ? safe.slice(0, PREVIEW_LINE_WIDTH - 3) + "..." : safe });
-  }
-  return { events, firstSeq, lastSeq, truncated, gap };
+  return {
+    events: eligible.slice(-PREVIEW_EVENT_LIMIT),
+    firstSeq,
+    lastSeq,
+    truncated: firstSeq > 1 || eligible.length > PREVIEW_EVENT_LIMIT,
+    gap,
+  };
 }
 
 /** Only the selected attempt's bounded snapshot is opened. */
 export async function readTerminalPreview(
   dataDir: string,
   session: TerminalSession,
-  secrets: readonly string[],
 ): Promise<PreviewRead> {
   if (session.role !== "parent" || session.sessionId === null || session.invocationOrdinal === null)
     return "unavailable";
@@ -129,7 +100,7 @@ export async function readTerminalPreview(
       )
         return "unavailable";
       const value: unknown = JSON.parse(content.toString("utf8", 0, bytesRead));
-      return projectSnapshot(value, session, secrets);
+      return projectSnapshot(value, session);
     } finally {
       await file.close();
     }

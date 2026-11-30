@@ -719,10 +719,9 @@ test("the monitor keeps its selected session and peek across identity, layout an
         {
           seq: 1,
           at: observedAt,
-          text: `Run ${number} narration`,
-          kind: "text",
+          text: number === 1 ? "read" : "write",
+          kind: "tool",
           done: true,
-          privatePrompt: false,
           sessionId,
           rootSessionId: sessionId,
           invocation: ordinal,
@@ -746,7 +745,7 @@ test("the monitor keeps its selected session and peek across identity, layout an
   presentation.setSoundControlAvailable(false);
   now += 250;
   presentation.controlMonitor("peek");
-  assert.doesNotMatch(stream.output.join(""), /Tab next|Following|narration/);
+  assert.doesNotMatch(stream.output.join(""), /Tab next|Following|Tool read|Tool write/);
 
   presentation.setSoundControlAvailable(true);
   now += 250;
@@ -755,7 +754,7 @@ test("the monitor keeps its selected session and peek across identity, layout an
   presentation.controlMonitor("peek");
   assert.match(stream.output.join(""), /> Parent inv 1/);
   assert.match(stream.output.join(""), /Following \| Output unavailable/);
-  assert.doesNotMatch(stream.output.join(""), /Run [12] narration/);
+  assert.doesNotMatch(stream.output.join(""), /Tool read|Tool write/);
 
   observeRoot(unverified.attemptId, unverified.invocationOrdinal!, "ses_run1");
   const target = readTarget();
@@ -767,12 +766,12 @@ test("the monitor keeps its selected session and peek across identity, layout an
   await waitFor(
     () => {
       now = verifiedAt + Date.now() - startedWaitingAt;
-      return stream.output.join("").includes("Run 1 narration");
+      return stream.output.join("").includes("Tool read");
     },
-    { label: "verified narration in the open peek" },
+    { label: "verified tool activity in the open peek" },
   );
   assert.match(stream.output.join(""), new RegExp(`> Parent ${target.reference}`));
-  assert.doesNotMatch(stream.output.join(""), /Run 2 narration/);
+  assert.doesNotMatch(stream.output.join(""), /Tool write/);
 
   const beforeResize = stream.output.length;
   stream.columns = 26;
@@ -846,7 +845,7 @@ test("the monitor keeps its selected session and peek across identity, layout an
   const beforeExit = stream.output.length;
   presentation.setSoundControlAvailable(false);
   presentation.setSoundControlAvailable(true);
-  assert.doesNotMatch(stream.output.slice(beforeExit).join(""), /Following|Paused|narration/);
+  assert.doesNotMatch(stream.output.slice(beforeExit).join(""), /Following|Paused|Tool read/);
 });
 
 test("help keeps the detail command and help/quit controls visible at short physical heights", () => {

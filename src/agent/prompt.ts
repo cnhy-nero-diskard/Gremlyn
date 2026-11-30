@@ -120,27 +120,3 @@ export function buildResolutionPrompt(
     .filter((part): part is string => part !== undefined)
     .join("\n\n");
 }
-
-/** Screen terminal narration against the exact prompt sent to the agent. */
-export function createPromptExcerptDetector(prompt: string): (text: string) => boolean {
-  const fragmentLength = 12;
-  // Keep the index bounded. Large prompts still allow tool labels in the peek.
-  if (prompt.length > 256 * 1024) return () => true;
-  const normalize = (text: string): string =>
-    text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
-  const source = normalize(prompt);
-  const fragments = new Set<string>();
-  for (let i = 0; i + fragmentLength <= source.length; i++) {
-    fragments.add(source.slice(i, i + fragmentLength));
-  }
-  return (text) => {
-    // Escape and format controls can change which characters become visible.
-    if (/[\p{Cc}\p{Cf}]/u.test(text.replace(/[\t\r\n]/g, ""))) return true;
-    const narration = normalize(text);
-    if (narration.length < fragmentLength) return !narration || source.includes(narration);
-    for (let i = 0; i + fragmentLength <= narration.length; i++) {
-      if (fragments.has(narration.slice(i, i + fragmentLength))) return true;
-    }
-    return false;
-  };
-}

@@ -494,8 +494,9 @@ telemetry leave its current activity unknown.
 
 Press **Tab** to select the next session, **Enter** to open or close its
 output peek, and **Space** to pause or resume follow. Press **?** or **h** for
-help. The peek shows recent attributable narration and tool labels and marks
-truncation and gaps. If new output evicts a paused position, the peek reports
+help. The peek shows recent tool labels and activity notices and marks
+truncation and gaps. Narration appears as a generic activity notice. If new
+output evicts a paused position, the peek reports
 the gap and shows the remaining tail. OpenCode child peeks currently show
 recorded lifecycle events with **Output unavailable**, because the runtime
 supplies child status only. The dashboard stays visible when stdin cannot

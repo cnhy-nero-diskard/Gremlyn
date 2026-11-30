@@ -648,7 +648,7 @@ export class TerminalPresentation {
       this.peek = new TerminalPeek(async (session) =>
         session.role === "child"
           ? readTerminalChildLifecycle(db, session)
-          : readTerminalPreview(dataDir, session, this.secrets),
+          : readTerminalPreview(dataDir, session),
       );
     this.observe = observe;
     const refresh = (): void => {

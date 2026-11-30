@@ -22,7 +22,7 @@ Show the job stage and elapsed time first. Use a stage counter only where record
 
 Reuse bounded activity snapshots and safe session metadata. For the selected session, derive a monotonic cursor over attributable preview entries and place recent lines in a small bounded buffer. A collapsed peek needs no transcript read. Read at a bounded cadence even during high-output sessions, and cap per-refresh work before rendering. The pause state pins the retained cursor. If retention evicts the cursor during a pause, disclose the gap and make the remaining output available.
 
-Start with attributable primary narration, approved tool labels/status, and lifecycle events. Render a child transcript only if the existing supported source independently supplies attributable, sanitized content. Show child lifecycle events and **Output unavailable** otherwise. Apply an explicit allowlist and remove terminal controls as well as secrets. Some existing snapshot text can contain tool arguments, so rendering the raw snapshot would broaden what the terminal exposes.
+Show attributable primary updates using a fixed activity label alongside allowlisted tool labels and status events. Free-form narration can echo short confidential values or paraphrase private instructions, so the terminal represents it with a generic update notice. Show child lifecycle events and **Output unavailable** when the child has no safe output source.
 
 ### Use the current terminal controller and input path
 

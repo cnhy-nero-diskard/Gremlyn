@@ -83,11 +83,7 @@ import {
   type ProviderCatalogSnapshot,
 } from "../agent/provider-catalog.js";
 import { writeAgentOutput } from "../agent/output.js";
-import {
-  buildResolutionPrompt,
-  createPromptExcerptDetector,
-  type InheritedValidationFailure,
-} from "../agent/prompt.js";
+import { buildResolutionPrompt, type InheritedValidationFailure } from "../agent/prompt.js";
 import { reconstructReviewContext } from "../context/review.js";
 import { authorizeCommand } from "../gate/authorize.js";
 import type { GitHubClient } from "../github/client.js";
@@ -2628,11 +2624,7 @@ export class ResolutionOrchestrator {
         this.options.orchestratorLogin,
         inheritedFailure,
       );
-      const recorder = new ActivityRecorder(
-        ACTIVITY_LINE_MAPPERS[executor.id],
-        undefined,
-        createPromptExcerptDetector(prompt),
-      );
+      const recorder = new ActivityRecorder(ACTIVITY_LINE_MAPPERS[executor.id]);
       let lastFlush = 0;
       const flush = (): void => {
         if (!recorder.hasChanges) return;

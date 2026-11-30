@@ -13,7 +13,6 @@ import {
   opencodeLineMapper,
   writeActivity,
 } from "../src/agent/activity.js";
-import { createPromptExcerptDetector } from "../src/agent/prompt.js";
 import { FixtureGitHubClient } from "../src/github/fixture.js";
 import { createShutdownHandler } from "../src/index.js";
 import { createDefaultCommandRegistry } from "../src/ingest/commands.js";
@@ -38,7 +37,6 @@ import { resolveTerminalOptions } from "../src/terminal/options.js";
 import { readTerminalSnapshot, type TerminalSnapshot } from "../src/terminal/projection.js";
 import {
   PREVIEW_EVENT_LIMIT,
-  PREVIEW_LINE_WIDTH,
   readTerminalPreview,
 } from "../src/terminal/preview.js";
 import type { AgentExecutor, AgentResult, AgentRunOptions, NormalizedEvent } from "../src/types.js";
@@ -417,11 +415,7 @@ test("sustained output and blocked terminal writes leave job execution, logs and
     await waitFor(() => fixture.stream.output.length > beforeBlock, "first blocked terminal write");
     const accepted = fixture.stream.output.length;
     fixture.presentation.controlMonitor("peek");
-    const recorder = new ActivityRecorder(
-      opencodeLineMapper,
-      undefined,
-      createPromptExcerptDetector("Make a small, targeted change."),
-    );
+    const recorder = new ActivityRecorder(opencodeLineMapper);
     const padding = "verbose fixture ".repeat(200);
     const attribution = {
       sessionId,
@@ -444,11 +438,11 @@ test("sustained output and blocked terminal writes leave job execution, logs and
       const snapshot = recorder.snapshot();
       assert.equal(snapshot.blocks.length, ACTIVITY_BLOCK_LIMIT);
       writeActivity(fixture.dataDir, attemptId, snapshot);
-      const result = await readTerminalPreview(fixture.dataDir, session, []);
+      const result = await readTerminalPreview(fixture.dataDir, session);
       if (typeof result === "string") assert.fail(result);
       assert.equal(result.events.length, PREVIEW_EVENT_LIMIT);
       assert.equal(result.events.at(-1)?.seq, (batch + 1) * 300);
-      assert.ok(result.events.every(({ line }) => line.length <= PREVIEW_LINE_WIDTH));
+      assert.ok(result.events.every(({ line }) => line === "Agent update"));
       fixture.logger.warn("busy fixture diagnostic", { batch });
     }
     assert.equal(fixture.stream.output.length, accepted);

@@ -10,12 +10,10 @@ import {
   opencodeLineMapper,
   writeActivity,
 } from "../src/agent/activity.js";
-import { createPromptExcerptDetector } from "../src/agent/prompt.js";
 import {
   MAX_PREVIEW_SNAPSHOT_BYTES,
   PREVIEW_EVENT_LIMIT,
   PREVIEW_INTERVAL_MS,
-  PREVIEW_LINE_WIDTH,
   readTerminalPreview,
   TerminalPeek,
 } from "../src/terminal/preview.js";
@@ -45,9 +43,8 @@ function block(seq: number, text: string, from = parent) {
   return {
     seq,
     text,
-    kind: "text",
+    kind: "tool",
     done: true,
-    privatePrompt: false,
     sessionId: from.sessionId,
     rootSessionId: from.sessionId,
     invocation: from.invocationOrdinal,
@@ -66,15 +63,9 @@ async function fixture(t: TestContext) {
   };
 }
 
-test("the snapshot reader keeps ordered, attributable and approved preview content only", async (t) => {
+test("the snapshot reader emits fixed labels even when narration repeats a short confidential value", async (t) => {
   const { dataDir, write } = await fixture(t);
-  const detectPromptExcerpt = createPromptExcerptDetector(
-    "Review instructions:\nThe internal migration deadline is December 15. Do not publish it.",
-  );
-  const recorder = new ActivityRecorder(opencodeLineMapper, undefined, detectPromptExcerpt);
-  assert.equal(detectPromptExcerpt("December 15"), true);
-  assert.equal(detectPromptExcerpt("\x1b[2JEdited three unit tests."), true);
-  assert.equal(detectPromptExcerpt("Edited three unit tests."), false);
+  const recorder = new ActivityRecorder(opencodeLineMapper);
   const attribution = {
     sessionId: "ses_parent",
     rootSessionId: "ses_parent",
@@ -82,22 +73,22 @@ test("the snapshot reader keeps ordered, attributable and approved preview conte
     role: "parent",
   } as const;
   for (const part of [
-    { text: "I will proceed given that the INTERNAL migration\n deadline is December 15." },
+    { text: "I noted ZQ7-41B for later." },
     { text: "private user payload", role: "user" },
   ]) {
     recorder.push(JSON.stringify({ type: "text", sessionID: "ses_parent", part }), attribution);
   }
   const captured = recorder.snapshot().blocks;
-  assert.equal(captured[0]?.privatePrompt, true);
+  assert.equal(captured[0]?.text, "I noted ZQ7-41B for later.");
   assert.equal(captured.length, 1);
 
   await write([
-    ...captured,
-    { ...block(2, "unverified output"), invocation: undefined, sessionId: undefined },
-    block(3, "other attempt output", other),
-    { ...block(4, "prior invocation output"), invocation: 2 },
+    ...captured.map((entry) => ({ ...entry, privatePrompt: false })),
+    { ...block(2, "read"), invocation: undefined, sessionId: undefined },
+    block(3, "read", other),
+    { ...block(4, "read"), invocation: 2 },
     {
-      ...block(5, "child output"),
+      ...block(5, "read"),
       sessionId: "ses_child",
       parentSessionId: "ses_parent",
       role: "child",
@@ -106,49 +97,32 @@ test("the snapshot reader keeps ordered, attributable and approved preview conte
     { ...block(7, "private tool error"), kind: "result" },
     {
       ...block(8, 'bash\n{"command":"raw tool payload"}'),
-      kind: "tool",
       at: "2026-11-30T10:00:09Z",
     },
     {
-      ...block(
-        9,
-        "Secrets fixture-known password='fixture-assignment' sk-abcdefghijklmno123456 https://abc:xyz@example.test/.",
-      ),
+      ...block(9, "The go-ahead can wait until the middle of the month.\x1b[2J"),
+      kind: "text",
       at: "2026-11-30T10:00:01Z",
     },
-    block(10, "user: private prompt marker"),
-    block(11, "OK\x1b[2J\x07 \x9d0;hidden title\x9c\x1bPskip graphic\x1b\\ safe"),
-    block(12, "x".repeat(1_000)),
-    { ...block(13, "legacy unscreened narration"), privatePrompt: undefined },
+    block(10, "ZQ7-41B\npassword=fixture-secret"),
   ]);
-  const result = await readTerminalPreview(dataDir, parent, ["fixture-known"]);
-  assert.equal(typeof result, "object");
+  const result = await readTerminalPreview(dataDir, parent);
   if (typeof result === "string") assert.fail(result);
-  assert.deepEqual(
-    result.events.map(({ seq }) => seq),
-    [8, 9, 11, 12],
-  );
-  assert.equal(result.events[0]?.line, "Tool bash");
-  const joined = result.events.map(({ line }) => line).join(" ");
-  assert.doesNotMatch(
-    joined,
-    /private|migration|December|unscreened|raw tool payload|fixture-known|fixture-assignment|sk-abcdefgh|abc:xyz|hidden title|skip graphic/i,
-  );
-  assert.match(joined, /OK safe/);
-  assert.match(joined, /Secrets \[redacted\] password=\[redacted\]/);
-  assert.ok(
-    result.events.every(({ line }) => line.length <= PREVIEW_LINE_WIDTH && /^[ -~]*$/.test(line)),
-  );
-  assert.ok(result.truncated);
+  assert.deepEqual(result.events, [
+    { seq: 1, line: "Agent update" },
+    { seq: 8, line: "Tool bash" },
+    { seq: 9, line: "Agent update" },
+    { seq: 10, line: "Tool action" },
+  ]);
   assert.ok(result.gap);
 });
 
 test("missing, oversized, partial or reordered snapshots degrade and a reconnect preserves the safe cursor", async (t) => {
   const { dataDir, write } = await fixture(t);
   const path = activityPath(dataDir, parent.attemptId);
-  assert.equal(await readTerminalPreview(dataDir, parent, []), "unavailable");
+  assert.equal(await readTerminalPreview(dataDir, parent), "unavailable");
   let read: ReturnType<typeof readTerminalPreview> | undefined;
-  const peek = new TerminalPeek((session) => (read = readTerminalPreview(dataDir, session, [])));
+  const peek = new TerminalPeek((session) => (read = readTerminalPreview(dataDir, session)));
   peek.select(parent);
   const refresh = async (at: number) => {
     peek.refresh(parent, at);
@@ -157,44 +131,32 @@ test("missing, oversized, partial or reordered snapshots degrade and a reconnect
     return peek.lines(parent, 6);
   };
 
-  await write([block(1, "first fixture output"), block(2, "second fixture output")]);
-  assert.deepEqual(await refresh(0), [
-    "Following",
-    "first fixture output",
-    "second fixture output",
-  ]);
+  await write([block(1, "read"), block(2, "write")]);
+  assert.deepEqual(await refresh(0), ["Following", "Tool read", "Tool write"]);
   await writeFile(path, '{"blocks":[{"seq":1');
   assert.deepEqual(await refresh(1_000), [
     "Following | Coverage gap",
-    "first fixture output",
-    "second fixture output",
+    "Tool read",
+    "Tool write",
   ]);
   await truncate(path, MAX_PREVIEW_SNAPSHOT_BYTES + 1);
   assert.match((await refresh(2_000))[0]!, /Snapshot too large/);
   await write([block(1, "stale snapshot")]);
   assert.match((await refresh(3_000))[0]!, /Coverage gap/);
   await write([block(2, "reordered"), block(1, "invalid")]);
-  assert.equal(await readTerminalPreview(dataDir, parent, []), "unavailable");
-  await write([
-    block(1, "first fixture output"),
-    block(2, "second fixture output"),
-    block(4, "new fixture output"),
-  ]);
+  assert.equal(await readTerminalPreview(dataDir, parent), "unavailable");
+  await write([block(1, "read"), block(2, "write"), block(4, "bash")]);
   assert.deepEqual(await refresh(4_000), [
     "Following | Coverage gap",
-    "first fixture output",
-    "second fixture output",
-    "new fixture output",
+    "Tool read",
+    "Tool write",
+    "Tool bash",
   ]);
 });
 
 test("ambiguous dropped stream events leave a coverage gap for their invocation", async (t) => {
   const { dataDir } = await fixture(t);
-  const recorder = new ActivityRecorder(
-    opencodeLineMapper,
-    undefined,
-    createPromptExcerptDetector("Handle review feedback."),
-  );
+  const recorder = new ActivityRecorder(opencodeLineMapper);
   const push = (text: string, sessionId: unknown, from = parent) =>
     recorder.push(JSON.stringify({ type: "text", sessionID: sessionId, part: { text } }), {
       sessionId: from.sessionId!,
@@ -206,8 +168,8 @@ test("ambiguous dropped stream events leave a coverage gap for their invocation"
   writeActivity(dataDir, parent.attemptId, recorder.snapshot());
   push("Foreign payload", "ses_child");
   assert.equal(recorder.hasChanges, false);
-  assert.deepEqual(await readTerminalPreview(dataDir, parent, []), {
-    events: [{ seq: 1, line: "Verified first output" }],
+  assert.deepEqual(await readTerminalPreview(dataDir, parent), {
+    events: [{ seq: 1, line: "Agent update" }],
     firstSeq: 1,
     lastSeq: 1,
     truncated: false,
@@ -220,13 +182,13 @@ test("ambiguous dropped stream events leave a coverage gap for their invocation"
   assert.equal(dropped.blocks.length, 1);
   assert.equal(dropped.streamGapInvocation, parent.invocationOrdinal);
   writeActivity(dataDir, parent.attemptId, dropped);
-  const trailingGap = readTerminalPreview(dataDir, parent, []);
+  const trailingGap = readTerminalPreview(dataDir, parent);
   const peek = new TerminalPeek(() => trailingGap);
   peek.select(parent);
   peek.refresh(parent, 0);
   await trailingGap;
   await setImmediate();
-  assert.deepEqual(peek.lines(parent, 6), ["Following | Coverage gap", "Verified first output"]);
+  assert.deepEqual(peek.lines(parent, 6), ["Following | Coverage gap", "Agent update"]);
   push("Malformed payload", 42);
   push("Verified second output", parent.sessionId);
   const next = { ...parent, sessionId: "ses_retry", invocationOrdinal: parent.invocationOrdinal! + 1 };
@@ -236,14 +198,14 @@ test("ambiguous dropped stream events leave a coverage gap for their invocation"
   assert.doesNotMatch(JSON.stringify(resumed), /payload/i);
   writeActivity(dataDir, parent.attemptId, resumed);
 
-  const result = await readTerminalPreview(dataDir, parent, []);
+  const result = await readTerminalPreview(dataDir, parent);
   if (typeof result === "string") assert.fail(result);
   assert.equal(result.gap, true);
   assert.deepEqual(
     result.events.map((event) => event.line),
-    ["Verified first output", "Verified second output"],
+    ["Agent update", "Agent update"],
   );
-  const retry = await readTerminalPreview(dataDir, next, []);
+  const retry = await readTerminalPreview(dataDir, next);
   if (typeof retry === "string") assert.fail(retry);
   assert.equal(retry.gap, false);
 });
@@ -254,7 +216,7 @@ test("pause pins the selected tail, reports eviction and resumes without replay 
   let reads = 0;
   const peek = new TerminalPeek((session) => {
     reads++;
-    return (read = readTerminalPreview(dataDir, session, []));
+    return (read = readTerminalPreview(dataDir, session));
   });
   const refresh = async (session: TerminalSession, at: number) => {
     peek.refresh(session, at);
@@ -263,10 +225,11 @@ test("pause pins the selected tail, reports eviction and resumes without replay 
     return peek.lines(session, 6);
   };
 
+  const tools = ["read", "write", "bash"];
   const burst = Array.from({ length: PREVIEW_EVENT_LIMIT + 3 }, (_, i) =>
-    block(i + 1, `event ${i + 1}`),
+    block(i + 1, tools[i] ?? "test"),
   );
-  const pinned = ["event 1", "event 2", "event 3"];
+  const pinned = ["Tool read", "Tool write", "Tool bash"];
   await write(burst.slice(0, 3));
   await refresh(parent, 0);
   assert.equal(reads, 0, "collapsed peeks make no reads");
@@ -287,16 +250,16 @@ test("pause pins the selected tail, reports eviction and resumes without replay 
   await write(burst);
   const evicted = await refresh(parent, 4 * PREVIEW_INTERVAL_MS);
   assert.match(evicted[0]!, /Paused output evicted/);
-  assert.match(evicted.at(-1)!, new RegExp(`event ${burst.length}$`));
+  assert.equal(evicted.at(-1), "Tool test");
   peek.toggleFollow();
   assert.match(peek.lines(parent, 6)[0]!, /^Following/);
 
-  await write([block(1, "second session only", other)], other);
+  await write([block(1, "webfetch", other)], other);
   peek.select(other);
   assert.deepEqual(peek.lines(parent, 6), []);
   assert.deepEqual(await refresh(other, 5 * PREVIEW_INTERVAL_MS), [
     "Following",
-    "second session only",
+    "Tool webfetch",
   ]);
   peek.select();
   assert.deepEqual(await refresh(other, 6 * PREVIEW_INTERVAL_MS), []);
@@ -304,8 +267,8 @@ test("pause pins the selected tail, reports eviction and resumes without replay 
 
 test("a pending snapshot read is coalesced across refreshes and discarded after selection changes", async (t) => {
   const { dataDir, write } = await fixture(t);
-  await write([block(1, "first session output")]);
-  await write([block(1, "second session output", other)], other);
+  await write([block(1, "read")]);
+  await write([block(1, "test", other)], other);
   let unblock!: () => void;
   const blocked = new Promise<void>((resolve) => {
     unblock = resolve;
@@ -314,7 +277,7 @@ test("a pending snapshot read is coalesced across refreshes and discarded after 
   const reads: string[] = [];
   const peek = new TerminalPeek((session) => {
     reads.push(session.key);
-    return (pending = blocked.then(() => readTerminalPreview(dataDir, session, [])));
+    return (pending = blocked.then(() => readTerminalPreview(dataDir, session)));
   });
   peek.select(parent);
   peek.refresh(parent, 0);
@@ -329,7 +292,7 @@ test("a pending snapshot read is coalesced across refreshes and discarded after 
   await pending;
   await setImmediate();
   assert.deepEqual(reads, [parent.key, other.key]);
-  assert.deepEqual(peek.lines(other, 6), ["Following", "second session output"]);
+  assert.deepEqual(peek.lines(other, 6), ["Following", "Tool test"]);
 });
 
 test("changing attribution discards stale preview data even when the selection key stays the same", async () => {
