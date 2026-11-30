@@ -24,6 +24,8 @@ Reuse bounded activity snapshots and safe session metadata. For the selected ses
 
 Show attributable primary updates using a fixed activity label alongside allowlisted tool labels and status events. Free-form narration can echo short confidential values or paraphrase private instructions, so the terminal represents it with a generic update notice. Show child lifecycle events and **Output unavailable** when the child has no safe output source.
 
+Follow-up work on meaningful live narration should evaluate structured runtime messages with a documented privacy boundary. The terminal can display those messages once their source can protect confidential prompt content, including short values and paraphrases.
+
 ### Use the current terminal controller and input path
 
 Keep one anchored display with bounded job and session windows and an overflow count. Shift the windows to keep the selected session and its next Tab target reachable. Use Tab to move selection, Enter to open or close the peek, and Space to toggle follow, with help visible alongside the existing sound controls. Keep the selected key stable across refreshes. When the session leaves the active set, clear its live state and select an available row without replaying the prior tail. On narrow layouts, favor the daemon/job status and selected session over expanding the peek beyond the display budget.
