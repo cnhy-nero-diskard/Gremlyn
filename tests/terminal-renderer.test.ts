@@ -897,7 +897,10 @@ test("Tab reaches active jobs beyond the display window and keeps an open peek w
     });
     jobs.setStatus(jobId, "preparing", attemptId);
     jobs.setStatus(jobId, "running", attemptId);
-    const { invocationId } = jobs.journalOpenCodeInvocation({ attemptId, requestedSource: "default" });
+    const { invocationId } = jobs.journalOpenCodeInvocation({
+      attemptId,
+      requestedSource: "default",
+    });
     jobs.recordOpenCodeInvocationLaunch({
       invocationId,
       parentSessionId: `ses_job_${prNumber}`,
@@ -968,7 +971,11 @@ test("Tab reaches active jobs beyond the display window and keeps an open peek w
 
   for (const job of snapshot(limit + 1).rows) {
     assert.ok(job.primary);
-    assert.match(tab(), new RegExp(`> Parent ${job.primary.reference}`), `Tab selects PR #${job.pr}`);
+    assert.match(
+      tab(),
+      new RegExp(`> Parent ${job.primary.reference}`),
+      `Tab selects PR #${job.pr}`,
+    );
   }
 });
 

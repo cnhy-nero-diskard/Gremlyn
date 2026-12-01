@@ -204,11 +204,14 @@ function opencodeWorkflowSection(repo: RepositorySummary, agents: AgentDefinitio
       "Your orchestrator team is saved but is not selected; new jobs still use the selected source below. " +
       "Activation makes its enabled children available to the primary, and the primary decides when to delegate.";
   } else if (state === "unavailable-managed") {
-    notice = "New jobs cannot safely use it until the saved definition is repaired or another agent is chosen.";
+    notice =
+      "New jobs cannot safely use it until the saved definition is repaired or another agent is chosen.";
   } else if (state === "no-team") {
-    notice = "OpenCode runs with its normal project/global configuration until a managed team is saved and activated.";
+    notice =
+      "OpenCode runs with its normal project/global configuration until a managed team is saved and activated.";
   } else {
-    notice = "Existing jobs and retries keep the selection recorded when they were created; only new jobs use this team.";
+    notice =
+      "Existing jobs and retries keep the selection recorded when they were created; only new jobs use this team.";
   }
   return `<section class="repo-opencode-workflow${inactive ? " is-inactive" : ""}" data-opencode-workflow data-repo-id="${String(repo.id)}" data-team-state="${state}" data-source="${selection.source}" data-selection-revision="${String(selection.revision)}" data-profile-revision="${profileRevision === null ? "" : String(profileRevision)}" data-activation-url="/repos/${String(repo.id)}/opencode-team-activation"><h4>Agent workflow</h4><p class="workflow-status" data-visual-state="${inactive ? "warning" : state === "active-managed" ? "success" : "neutral"}"><strong data-workflow-heading>${escapeHtml(workflowStateHeading(repo))}</strong> <span class="muted">New jobs use: ${workflowSourcePhrase(repo)}.</span></p>${notice === "" ? "" : `<p class="workflow-notice muted">${notice}</p>`}<p class="workflow-detail" data-workflow-launch>${workflowLaunchLine(timeline)}</p><div class="workflow-actions">${activate}${configure} ${change}</div></section>`;
 }
@@ -255,16 +258,14 @@ function opencodeAgentsSection(repo: RepositorySummary, agents: AgentDefinitions
                 ? "Available to orchestrator"
                 : "Enabled in saved team"
               : "Disabled";
-            const model =
-              subagent.model === null
-                ? `inherits ${primaryModel}`
-                : subagent.model;
+            const model = subagent.model === null ? `inherits ${primaryModel}` : subagent.model;
             return `<li><span class="chip"><code>${escapeHtml(subagent.id)}</code></span><span class="chip" data-availability="${subagent.enabled ? (active ? "available" : "saved") : "disabled"}">${available}</span><span class="chip">model: ${escapeHtml(model)}</span><span class="chip">tools: ${escapeHtml(permissionPreset(subagent.permissions))}</span>${stepLimitChip(subagent.stepLimit)}<small class="muted">${escapeHtml(subagent.description)}</small></li>`;
           })
           .join("");
-  const noEnabled = active && enabledCount === 0
-    ? '<li data-no-enabled-children><span class="chip">No enabled children</span><small class="muted">This active team has no enabled children, so the primary has no managed child to delegate to.</small></li>'
-    : "";
+  const noEnabled =
+    active && enabledCount === 0
+      ? '<li data-no-enabled-children><span class="chip">No enabled children</span><small class="muted">This active team has no enabled children, so the primary has no managed child to delegate to.</small></li>'
+      : "";
   const foot = `<p class="panel-foot"><span class="chip" data-revision-value>revision ${String(profile.revision)}</span><span class="muted"> Only enabled children are callable by the primary, and then only as definitions: activation makes them available and the primary decides when to delegate, so a saved or active roster is never evidence that a child ran. A default or native runner can still delegate through its own configuration. External-directory access and nested delegation are always denied for managed agents.</span></p>`;
   return `<div class="repo-opencode-agents" id="${anchor}" data-opencode-agents data-repo-id="${String(repo.id)}" data-has-profile="1" data-revision="${String(profile.revision)}" data-active="${active ? "1" : "0"}" data-primary-id="${escapeHtml(profile.primaryId)}">${heading}<ul class="cmd-list">${primary}${children}${noEnabled}</ul>${foot}</div>`;
 }

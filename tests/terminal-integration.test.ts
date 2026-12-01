@@ -35,10 +35,7 @@ import {
 import { snapshotLines, TerminalPresentation } from "../src/terminal/controller.js";
 import { resolveTerminalOptions } from "../src/terminal/options.js";
 import { readTerminalSnapshot, type TerminalSnapshot } from "../src/terminal/projection.js";
-import {
-  PREVIEW_EVENT_LIMIT,
-  readTerminalPreview,
-} from "../src/terminal/preview.js";
+import { PREVIEW_EVENT_LIMIT, readTerminalPreview } from "../src/terminal/preview.js";
 import type { AgentExecutor, AgentResult, AgentRunOptions, NormalizedEvent } from "../src/types.js";
 import { createTempRepo, remoteSha, type TempRepo } from "./helpers/gitrepo.js";
 
