@@ -6,7 +6,7 @@
 
 ## 2. Agent conflict resolution
 
-- [ ] 2.1 Add `buildConflictResolutionPrompt` to `src/agent/prompt.ts` (unmerged files + conflicting hunks as delimited data, preserve-both-intents instructions, agent must not commit/push) and verify via a prompt unit test that conflict paths appear delimited and fixed instructions forbid git publish.
+- [x] 2.1 Add `buildConflictResolutionPrompt` to `src/agent/prompt.ts` (unmerged files + conflicting hunks as delimited data, preserve-both-intents instructions, agent must not commit/push) and verify via a prompt unit test that conflict paths appear delimited and fixed instructions forbid git publish.
 - [ ] 2.2 Wire same-attempt agent re-invocation in `src/orchestrator/resolution.ts` (reuse executor, model/provider/effort, `attemptDataDir` credentials, review context) triggered only on conflicted merge, and verify with a fake-executor orchestrator test that a conflicted merge re-invokes once and commits the resolution.
 
 ## 3. Re-validation and reporting
