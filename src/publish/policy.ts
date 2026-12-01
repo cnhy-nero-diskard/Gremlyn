@@ -251,7 +251,8 @@ async function retainFailedCandidateAsEdits(input: {
     ) {
       return;
     }
-    await git(["reset", "--mixed", preparedHead], { cwd: workspacePath });
+    // Keep staged intent so a force-added ignored file remains visible to the retry.
+    await git(["reset", "--soft", preparedHead], { cwd: workspacePath });
   } catch {
     // Keeping the candidate private is preferable to risking a reset after a
     // failed provenance or remote-head check.

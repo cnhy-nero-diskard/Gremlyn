@@ -609,6 +609,86 @@ test("a successful validator command that edits tracked source cannot publish", 
   store.close();
 });
 
+test("same-head validation retry preserves a force-added ignored-only candidate", async () => {
+  const repo = await createTempRepo();
+  const base = await pushCommit(
+    repo.sourcePath,
+    repo.headBranch,
+    ".gitignore",
+    "generated/required.ts\n",
+    "ignore generated fixture",
+  );
+  const { cwd, input } = await preparePublicationAt(repo, 71, base);
+  mkdirSync(join(cwd, "generated"));
+  writeFileSync(join(cwd, "generated", "required.ts"), "export const required = true;\n");
+  await git(["add", "-f", "generated/required.ts"], { cwd });
+  assert.deepEqual(await statusEntries(cwd), ["A  generated/required.ts"]);
+
+  const { store, attemptId } = createValidationAttempt(repo.root);
+  const validate = async (
+    candidatePath: string,
+    verifyCandidate: () => Promise<boolean>,
+    exitCode: number,
+  ) =>
+    runValidationCommands({
+      commands: [["fixture-check"]],
+      cwd: candidatePath,
+      dataDir: repo.root,
+      attemptId,
+      db: store.db,
+      verifyCandidate,
+      runner: async () => ({ stdout: "fixture output", stderr: "", exitCode }),
+    });
+
+  const failed = await publishIfEligible({
+    ...input,
+    attemptId,
+    revalidate: async (_pendingMerge, candidatePath, verifyCandidate) => {
+      assert.ok(candidatePath);
+      assert.ok(verifyCandidate);
+      assert.equal(
+        readFileSync(join(candidatePath, "generated", "required.ts"), "utf8"),
+        "export const required = true;\n",
+      );
+      const validation = await validate(candidatePath, verifyCandidate, 1);
+      return validation.succeeded ? undefined : "validation-failed";
+    },
+  });
+
+  assert.deepEqual(failed, { kind: "blocked", reason: "validation-failed" });
+  assert.equal(await headSha(cwd), base);
+  assert.equal(await remoteSha(repo.remotePath, repo.headBranch), base);
+  assert.deepEqual(await statusEntries(cwd), ["A  generated/required.ts"]);
+  const retainedCommit = (
+    await git(["rev-parse", `refs/gremlyn/retained-attempts/${attemptId}`], { cwd })
+  ).stdout.trim();
+  assert.equal((await git(["rev-parse", `${retainedCommit}^`], { cwd })).stdout.trim(), base);
+
+  const retried = await publishIfEligible({
+    ...input,
+    attemptId,
+    revalidate: async (_pendingMerge, candidatePath, verifyCandidate) => {
+      assert.ok(candidatePath);
+      assert.ok(verifyCandidate);
+      assert.equal(
+        readFileSync(join(candidatePath, "generated", "required.ts"), "utf8"),
+        "export const required = true;\n",
+      );
+      const validation = await validate(candidatePath, verifyCandidate, 0);
+      return validation.succeeded ? undefined : "validation-failed";
+    },
+  });
+
+  assert.equal(retried.kind, "published");
+  if (retried.kind !== "published") throw new Error("expected the validated retry to publish");
+  assert.equal(await remoteSha(repo.remotePath, repo.headBranch), retried.commitSha);
+  assert.equal(
+    (await git(["show", `${retried.commitSha}:generated/required.ts`], { cwd })).stdout,
+    "export const required = true;",
+  );
+  store.close();
+});
+
 test("candidate dependencies are copied, portable, and isolated on success and failure", async () => {
   for (const exitCode of [0, 1]) {
     const repo = await createTempRepo();
