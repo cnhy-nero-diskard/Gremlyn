@@ -12,6 +12,8 @@ import {
   recoveryMergeMessage,
 } from "../src/publish/gitops.js";
 import { publishIfEligible } from "../src/publish/policy.js";
+import { JobStore } from "../src/store/jobs.js";
+import { Store } from "../src/store/db.js";
 import { prepareWorkspace } from "../src/workspace/worktree.js";
 import { runValidationCommands } from "../src/validate/runner.js";
 import {
@@ -25,6 +27,39 @@ import {
 import { createTempRepo, pushCommit, remoteSha } from "./helpers/gitrepo.js";
 
 const AUTHOR = { name: "Human Developer", email: "developer@example.com" };
+
+function createValidationAttempt(dataDir: string): { store: Store; attemptId: number } {
+  const store = new Store({ dataDir, file: ":memory:" });
+  const repoId = Number(
+    store.db
+      .prepare(
+        `INSERT INTO repositories
+           (owner, name, source_path, workspace_root, agent, model, provider, effort)
+         VALUES ('acme', 'widgets', 'source', 'workspaces', 'fake', 'model', 'provider', 'xhigh')`,
+      )
+      .run().lastInsertRowid,
+  );
+  const jobs = new JobStore(store.db);
+  const created = jobs.createJob({
+    repoId,
+    prNumber: 1,
+    commentId: 10,
+    command: "RESOLVE",
+    threadId: "9",
+    authorLogin: "developer",
+    observedAt: new Date().toISOString(),
+  });
+  assert.equal(created.kind, "created");
+  if (created.kind !== "created") throw new Error("job not created");
+  const attempt = jobs.createAttempt({
+    jobId: created.jobId,
+    agent: "fake",
+    model: "model",
+    provider: "provider",
+    effort: "xhigh",
+  });
+  return { store, attemptId: attempt.attemptId };
+}
 
 test("commit and non-force push land on the PR head branch without rewriting history", async () => {
   const repo = await createTempRepo();
@@ -168,6 +203,7 @@ async function preparePublicationAt(
       workspacePath: cwd,
       headBranch: repo.headBranch,
       commentId: 1001,
+      attemptId: prNumber,
       author: AUTHOR,
       signal: new AbortController().signal,
       facts: {
@@ -517,9 +553,12 @@ test("a successful validator command that edits tracked source cannot publish", 
   const { repo, cwd, input } = await preparePublication(60);
   writeFileSync(join(cwd, "resolution.txt"), "resolution\n");
   const calls: string[] = [];
+  const { store, attemptId } = createValidationAttempt(repo.root);
+  let validationSucceeded: boolean | undefined;
 
   const result = await publishIfEligible({
     ...input,
+    attemptId,
     revalidate: async (_pendingMerge, candidatePath, verifyCandidate) => {
       assert.ok(candidatePath);
       assert.ok(verifyCandidate);
@@ -527,7 +566,8 @@ test("a successful validator command that edits tracked source cannot publish", 
         commands: [["rewrite-source"], ["must-not-run"]],
         cwd: candidatePath,
         dataDir: repo.root,
-        attemptId: 60,
+        attemptId,
+        db: store.db,
         verifyCandidate,
         runner: async (executable) => {
           calls.push(executable);
@@ -535,14 +575,38 @@ test("a successful validator command that edits tracked source cannot publish", 
           return { stdout: "", stderr: "", exitCode: 0 };
         },
       });
+      validationSucceeded = validation.succeeded;
       return validation.succeeded ? undefined : "validation-failed";
     },
   });
 
   assert.deepEqual(result, { kind: "blocked", reason: "validation-failed" });
+  assert.equal(validationSucceeded, false);
   assert.deepEqual(calls, ["rewrite-source"]);
   assert.equal(readFileSync(join(cwd, "feature.txt"), "utf8"), "feature work\n");
   assert.equal(await remoteSha(repo.remotePath, repo.headBranch), input.facts.expectedHeadSha);
+  const run = store.db
+    .prepare("SELECT exit_code, output_ref FROM validation_runs WHERE attempt_id = ?")
+    .get(attemptId) as { exit_code: number; output_ref: string };
+  assert.equal(run.exit_code, 1, "integrity failure is persisted as a validation failure");
+  const artifact = JSON.parse(readFileSync(run.output_ref, "utf8")) as {
+    exitCode: number;
+    validationFailure: { kind: string; synthetic: boolean; diagnostic: string };
+  };
+  assert.equal(artifact.exitCode, 0, "the command's actual exit code remains available");
+  assert.equal(artifact.validationFailure.kind, "candidate-integrity");
+  assert.equal(artifact.validationFailure.synthetic, true);
+  assert.match(artifact.validationFailure.diagnostic, /rewrite-source/);
+  assert.match(artifact.validationFailure.diagnostic, /tracked files changed/);
+  assert.equal(await headSha(cwd), input.facts.expectedHeadSha);
+  const retainedCommit = (
+    await git(["rev-parse", `refs/gremlyn/retained-attempts/${attemptId}`], { cwd })
+  ).stdout.trim();
+  assert.equal(
+    (await git(["rev-parse", `${retainedCommit}^`], { cwd })).stdout.trim(),
+    input.facts.expectedHeadSha,
+  );
+  store.close();
 });
 
 test("candidate dependencies are copied, portable, and isolated on success and failure", async () => {

@@ -95,6 +95,39 @@ test("validation commands run in argv order and persist separate outcomes", asyn
   store.close();
 });
 
+test("candidate verification errors fail closed without losing command evidence", async () => {
+  const { store, attemptId } = createAttempt();
+  const dataDir = mkdtempSync(join(tmpdir(), "gremlyn-validation-"));
+  const outcome = await runValidationCommands({
+    commands: [["npm", "test"]],
+    cwd: dataDir,
+    dataDir,
+    attemptId,
+    db: store.db,
+    verifyCandidate: async () => {
+      throw new Error("unavailable candidate details must not leak");
+    },
+    runner: async () => ({ stdout: "tests passed", stderr: "", exitCode: 0 }),
+  });
+
+  assert.equal(outcome.succeeded, false);
+  const row = store.db
+    .prepare("SELECT command, exit_code, output_ref FROM validation_runs WHERE attempt_id = ?")
+    .get(attemptId) as { command: string; exit_code: number; output_ref: string };
+  assert.equal(row.command, JSON.stringify(["npm", "test"]));
+  assert.equal(row.exit_code, 1);
+  const artifact = JSON.parse(readFileSync(row.output_ref, "utf8")) as {
+    stdout: string;
+    exitCode: number;
+    validationFailure: { diagnostic: string };
+  };
+  assert.equal(artifact.stdout, "tests passed");
+  assert.equal(artifact.exitCode, 0);
+  assert.match(artifact.validationFailure.diagnostic, /could not be verified/);
+  assert.doesNotMatch(artifact.validationFailure.diagnostic, /unavailable candidate details/);
+  store.close();
+});
+
 test("empty validation configuration performs no fallback command", async () => {
   let invoked = false;
   const outcome = await runValidationCommands({
@@ -188,6 +221,7 @@ test("a successful agent with no changes publishes nothing", async () => {
     },
     workspacePath: prepared.path,
     headBranch: repo.headBranch,
+    attemptId: 63,
     revalidate: async (pendingMerge, candidatePath) => {
       assert.equal(pendingMerge, false);
       assert.ok(candidatePath);
@@ -225,6 +259,7 @@ test("eligible work gets an attributable deterministic commit recorded by the ca
     },
     workspacePath: prepared.path,
     headBranch: repo.headBranch,
+    attemptId: 64,
     revalidate: async (pendingMerge, candidatePath) => {
       assert.equal(pendingMerge, false);
       assert.ok(candidatePath);
@@ -274,6 +309,7 @@ test("a cancel before the commit publishes nothing even when every precondition 
     },
     workspacePath: prepared.path,
     headBranch: repo.headBranch,
+    attemptId: 65,
     revalidate: async () => assert.fail("cancelled publication must not revalidate"),
     commentId: 65,
     author: AUTHOR,
@@ -312,6 +348,7 @@ test("a cancel between the commit and the push keeps the commit and records it u
     },
     workspacePath: prepared.path,
     headBranch: repo.headBranch,
+    attemptId: 66,
     revalidate: async () => assert.fail("cancelled publication must not revalidate"),
     commentId: 66,
     author: AUTHOR,
@@ -367,6 +404,7 @@ test("a failed push still leaves the commit it was pushing recorded and unpushed
       },
       workspacePath: prepared.path,
       headBranch: repo.headBranch,
+      attemptId: 67,
       revalidate: async (_pendingMerge, candidatePath) => {
         assert.ok(candidatePath);
         return undefined;
@@ -411,6 +449,7 @@ test("moving the head after every revalidation exhausts recovery without a push"
     facts: { ...passingFacts(), expectedHeadSha: baseSha, currentHeadSha: movedSha },
     workspacePath: cwd,
     headBranch: repo.headBranch,
+    attemptId: 68,
     commentId: 68,
     author: AUTHOR,
     signal: new AbortController().signal,

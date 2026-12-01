@@ -652,7 +652,7 @@ export class ResolutionOrchestrator {
     try {
       const parsed: unknown = JSON.parse(row.command);
       if (!Array.isArray(parsed)) return undefined;
-      command = parsed.map(String);
+      command = parsed.map((part) => this.redact(String(part)));
     } catch {
       return undefined;
     }
@@ -661,8 +661,13 @@ export class ResolutionOrchestrator {
       const captured = JSON.parse(readFileSync(row.output_ref, "utf8")) as {
         stdout?: string;
         stderr?: string;
+        validationFailure?: { diagnostic?: string };
       };
-      output = [captured.stdout ?? "", captured.stderr ?? ""]
+      output = [
+        captured.validationFailure?.diagnostic ?? "",
+        captured.stdout ?? "",
+        captured.stderr ?? "",
+      ]
         .filter((part) => part.length > 0)
         .join("\n");
     } catch (error) {
@@ -2963,6 +2968,7 @@ export class ResolutionOrchestrator {
         workspacePath: workspace.path,
         headBranch: context.headBranch,
         commentId,
+        attemptId,
         author: this.options.commitAuthor,
         seedFiles: repository.workspaceSeedFiles,
         // Publishing is the one stage whose consequences leave the machine, so

@@ -918,6 +918,127 @@ test("retry resumes edits from an attempt blocked by a failing validation comman
   data.store.close();
 });
 
+test("a real validation failure retains same-head edits and diagnostics for retry", async () => {
+  const validation = [
+    process.execPath,
+    "-e",
+    "const fs = require('node:fs'); const actual = fs.readFileSync('resolved.txt', 'utf8'); if (actual !== 'corrected\\n') { console.log('FAIL: expected corrected fix'); process.exitCode = 1; }",
+  ];
+  const data = await setup("files-modified", { validationCommands: [validation] });
+  const originalRun = data.executor.run.bind(data.executor);
+  data.executor.run = async (options) => {
+    const retry = data.executor.runs.length > 0;
+    if (retry) {
+      assert.equal(readFileSync(join(options.cwd, "resolved.txt"), "utf8"), "resolved\n");
+      assert.match(options.prompt, /already contains uncommitted edits from a previous attempt/);
+      assert.match(options.prompt, /FAIL: expected corrected fix/);
+      assert.ok(
+        options.prompt.indexOf(INHERITED_FAILURE_START) > options.prompt.indexOf(CONTEXT_END),
+        "validation output must remain outside the untrusted review context",
+      );
+    }
+    const result = await originalRun(options);
+    if (retry) writeFileSync(join(options.cwd, "resolved.txt"), "corrected\n", "utf8");
+    return result;
+  };
+
+  await assert.rejects(() => resolveEvent(data), /validation-failed/);
+  const job = data.store.db.prepare("SELECT id FROM jobs").get() as { id: number };
+  const first = data.store.db
+    .prepare(
+      `SELECT id, commit_sha, head_sha_at_prepare, has_uncommitted_changes, pushed, workspace_path
+       FROM attempts WHERE attempt_number = 1`,
+    )
+    .get() as {
+    id: number;
+    commit_sha: string;
+    head_sha_at_prepare: string;
+    has_uncommitted_changes: number;
+    pushed: number;
+    workspace_path: string;
+  };
+  assert.equal(first.head_sha_at_prepare, data.initialSha);
+  assert.equal(first.has_uncommitted_changes, 1);
+  assert.equal(first.pushed, 0);
+  assert.equal(await headSha(first.workspace_path), data.initialSha);
+  assert.ok((await statusEntries(first.workspace_path)).length > 0);
+  assert.equal(await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch), data.initialSha);
+  assert.equal(
+    (
+      await git(["rev-parse", `refs/gremlyn/retained-attempts/${first.id}`], {
+        cwd: first.workspace_path,
+      })
+    ).stdout.trim(),
+    first.commit_sha,
+  );
+  const failedRun = data.store.db
+    .prepare("SELECT exit_code, output_ref FROM validation_runs WHERE attempt_id = ?")
+    .get(first.id) as { exit_code: number; output_ref: string };
+  assert.equal(failedRun.exit_code, 1);
+  const artifact = JSON.parse(readFileSync(failedRun.output_ref, "utf8")) as {
+    stdout: string;
+  };
+  assert.match(artifact.stdout, /FAIL: expected corrected fix/);
+
+  const retried = await completeRetry(data, job.id);
+  assert.equal(retried.kind, "completed");
+  assert.equal(data.executor.runs.length, 2);
+  assert.notEqual(
+    await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch),
+    data.initialSha,
+  );
+  data.store.close();
+});
+
+test("candidate-integrity diagnostics are inherited by the same-head retry", async () => {
+  const validation = [
+    process.execPath,
+    "-e",
+    "const fs = require('node:fs'); if (fs.readFileSync('feature.txt', 'utf8') === 'feature work\\n') { fs.writeFileSync('feature.txt', 'mutated by validator\\n'); }",
+  ];
+  const data = await setup("files-modified", { validationCommands: [validation] });
+  const originalRun = data.executor.run.bind(data.executor);
+  data.executor.run = async (options) => {
+    const retry = data.executor.runs.length > 0;
+    if (retry) {
+      assert.equal(readFileSync(join(options.cwd, "feature.txt"), "utf8"), "feature work\n");
+      assert.match(options.prompt, /Candidate integrity check failed/);
+      assert.match(options.prompt, /tracked files changed in the isolated candidate/);
+    }
+    const result = await originalRun(options);
+    if (retry) writeFileSync(join(options.cwd, "feature.txt"), "integrity fixed\n", "utf8");
+    return result;
+  };
+
+  await assert.rejects(() => resolveEvent(data), /validation-failed/);
+  const job = data.store.db.prepare("SELECT id FROM jobs").get() as { id: number };
+  const failedAttempt = data.store.db
+    .prepare("SELECT id FROM attempts WHERE attempt_number = 1")
+    .get() as { id: number };
+  const validationRow = data.store.db
+    .prepare("SELECT exit_code, output_ref FROM validation_runs WHERE attempt_id = ?")
+    .get(failedAttempt.id) as { exit_code: number; output_ref: string };
+  assert.equal(validationRow.exit_code, 1);
+  const artifact = JSON.parse(readFileSync(validationRow.output_ref, "utf8")) as {
+    exitCode: number;
+    validationFailure: { kind: string; diagnostic: string };
+  };
+  assert.equal(artifact.exitCode, 0);
+  assert.equal(artifact.validationFailure.kind, "candidate-integrity");
+  assert.match(artifact.validationFailure.diagnostic, /tracked files changed/);
+
+  const retried = await completeRetry(data, job.id);
+  assert.equal(retried.kind, "completed");
+  const rows = data.store.db
+    .prepare("SELECT exit_code FROM validation_runs ORDER BY attempt_id")
+    .all() as { exit_code: number }[];
+  assert.deepEqual(
+    rows.map((row) => row.exit_code),
+    [1, 0],
+  );
+  data.store.close();
+});
+
 test("a fresh attempt is never told it inherited a validation failure", async () => {
   const data = await setup("files-modified");
   assert.equal((await resolveEvent(data)).kind, "completed");

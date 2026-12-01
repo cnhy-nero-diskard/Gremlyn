@@ -15,6 +15,7 @@ import type { WorkspaceInspection } from "../validate/inspection.js";
 import {
   git,
   GitError,
+  mergeInProgress,
   remoteHeadSha,
   statusEntries,
   unmergedEntries,
@@ -126,7 +127,7 @@ async function withCandidateWorktree<T>(input: {
     const unchangedBefore = await verifyCandidate();
     if (!unchangedBefore) return { unchanged: false };
     const value = await input.run(candidatePath, verifyCandidate);
-    return { value, unchanged: await verifyCandidate() };
+    return { value, unchanged: await verifyCandidate().catch(() => false) };
   } finally {
     if (added) {
       try {
@@ -180,6 +181,83 @@ export function resolutionCommitMessage(commentId: number): string {
   return `Resolve review feedback (comment ${commentId})`;
 }
 
+/**
+ * Keep a same-head validation failure resumable without making its candidate
+ * the workspace HEAD. The private ref is evidence only; retry admission still
+ * requires this attempt's dirty workspace and the exact prepared head.
+ */
+async function retainFailedCandidateAsEdits(input: {
+  workspacePath: string;
+  headBranch: string;
+  preparedHead: string;
+  commitSha: string;
+  attemptId: number;
+}): Promise<void> {
+  const { workspacePath, headBranch, preparedHead, commitSha, attemptId } = input;
+  try {
+    const [branch, head, parent, remote, status, unmerged, merging] = await Promise.all([
+      git(["rev-parse", "--abbrev-ref", "HEAD"], { cwd: workspacePath }).then(({ stdout }) =>
+        stdout.trim(),
+      ),
+      git(["rev-parse", "HEAD"], { cwd: workspacePath }).then(({ stdout }) => stdout.trim()),
+      git(["rev-parse", `${commitSha}^`], { cwd: workspacePath }).then(({ stdout }) =>
+        stdout.trim(),
+      ),
+      remoteHeadSha(workspacePath, headBranch),
+      statusEntries(workspacePath),
+      unmergedEntries(workspacePath),
+      mergeInProgress(workspacePath),
+    ]);
+    if (
+      branch !== headBranch ||
+      head !== commitSha ||
+      parent !== preparedHead ||
+      remote !== preparedHead ||
+      status.length > 0 ||
+      unmerged.length > 0 ||
+      merging
+    ) {
+      return;
+    }
+
+    await git(["update-ref", `refs/gremlyn/retained-attempts/${attemptId}`, commitSha], {
+      cwd: workspacePath,
+    });
+    const [
+      branchAfterRetention,
+      headAfterRetention,
+      parentAfterRetention,
+      remoteAfterRetention,
+      statusAfterRetention,
+    ] = await Promise.all([
+      git(["rev-parse", "--abbrev-ref", "HEAD"], { cwd: workspacePath }).then(({ stdout }) =>
+        stdout.trim(),
+      ),
+      git(["rev-parse", "HEAD"], { cwd: workspacePath }).then(({ stdout }) => stdout.trim()),
+      git(["rev-parse", `${commitSha}^`], { cwd: workspacePath }).then(({ stdout }) =>
+        stdout.trim(),
+      ),
+      remoteHeadSha(workspacePath, headBranch),
+      statusEntries(workspacePath),
+    ]);
+    if (
+      branchAfterRetention !== headBranch ||
+      headAfterRetention !== commitSha ||
+      parentAfterRetention !== preparedHead ||
+      remoteAfterRetention !== preparedHead ||
+      statusAfterRetention.length > 0 ||
+      (await unmergedEntries(workspacePath)).length > 0 ||
+      (await mergeInProgress(workspacePath))
+    ) {
+      return;
+    }
+    await git(["reset", "--mixed", preparedHead], { cwd: workspacePath });
+  } catch {
+    // Keeping the candidate private is preferable to risking a reset after a
+    // failed provenance or remote-head check.
+  }
+}
+
 export type PublicationResult =
   | { kind: "blocked"; reason: PublicationBlockReason }
   | { kind: "cancelled"; commitSha?: string }
@@ -203,6 +281,7 @@ export async function publishIfEligible(input: {
   workspacePath: string;
   headBranch: string;
   commentId: number;
+  attemptId: number;
   author: CommitAuthor;
   signal: AbortSignal;
   seedFiles?: readonly string[];
@@ -325,7 +404,19 @@ export async function publishIfEligible(input: {
           (validationBlock === "workspace-conflicted" || validationBlock === "validation-failed")
         )
           continue;
-        if (validationBlock !== undefined) return { kind: "blocked", reason: validationBlock };
+        if (validationBlock !== undefined) {
+          if (validationBlock === "validation-failed" && reason === undefined && !pendingMerge) {
+            await retainFailedCandidateAsEdits({
+              workspacePath,
+              headBranch,
+              preparedHead: input.facts.expectedHeadSha,
+              commitSha,
+              attemptId: input.attemptId,
+            });
+          }
+          signal.throwIfAborted();
+          return { kind: "blocked", reason: validationBlock };
+        }
         if (pendingMerge) {
           const cwd = workspacePath;
           const heads = await git(["rev-parse", "HEAD", "MERGE_HEAD"], { cwd }).then(
@@ -383,7 +474,19 @@ export async function publishIfEligible(input: {
         });
         signal.throwIfAborted();
         const validationBlock = candidate.unchanged ? candidate.value : "validation-failed";
-        if (validationBlock !== undefined) return { kind: "blocked", reason: validationBlock };
+        if (validationBlock !== undefined) {
+          if (validationBlock === "validation-failed" && reason === undefined) {
+            await retainFailedCandidateAsEdits({
+              workspacePath,
+              headBranch,
+              preparedHead: input.facts.expectedHeadSha,
+              commitSha,
+              attemptId: input.attemptId,
+            });
+          }
+          signal.throwIfAborted();
+          return { kind: "blocked", reason: validationBlock };
+        }
         candidateValidated = true;
       }
       signal.throwIfAborted();

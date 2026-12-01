@@ -86,12 +86,21 @@ export async function runValidationCommands(input: {
     if (!executable) throw new Error(`validation command ${index + 1} has no executable`);
     const started = performance.now();
     const result = await runner(executable, args, { cwd: input.cwd, shell: false });
-    if (input.verifyCandidate !== undefined && !(await input.verifyCandidate())) {
-      candidateChanged = true;
+    let integrityFailure: string | undefined;
+    if (input.verifyCandidate !== undefined) {
+      try {
+        if (!(await input.verifyCandidate())) {
+          integrityFailure = `Candidate integrity check failed after validation command \`${redact(command.join(" "))}\`: tracked files changed in the isolated candidate.`;
+        }
+      } catch {
+        integrityFailure = `Candidate integrity check failed after validation command \`${redact(command.join(" "))}\`: the isolated candidate could not be verified.`;
+      }
     }
+    candidateChanged ||= integrityFailure !== undefined;
     const durationMs = Math.max(0, Math.round(performance.now() - started));
     const seq = previousSeq + index + 1;
     const outputRef = join(outputDir, `attempt-${input.attemptId}-${seq}.json`);
+    const exitCode = integrityFailure !== undefined && result.exitCode === 0 ? 1 : result.exitCode;
     writeFileSync(
       outputRef,
       JSON.stringify(
@@ -101,13 +110,22 @@ export async function runValidationCommands(input: {
           stderr: redact(result.stderr),
           exitCode: result.exitCode,
           durationMs,
+          ...(integrityFailure === undefined
+            ? {}
+            : {
+                validationFailure: {
+                  kind: "candidate-integrity",
+                  synthetic: exitCode !== result.exitCode,
+                  diagnostic: redact(integrityFailure),
+                },
+              }),
         },
         null,
         2,
       ) + "\n",
       "utf8",
     );
-    const run = { seq, command: [...command], exitCode: result.exitCode, durationMs, outputRef };
+    const run = { seq, command: [...command], exitCode, durationMs, outputRef };
     runs.push(run);
     input.db
       ?.prepare(
@@ -115,8 +133,10 @@ export async function runValidationCommands(input: {
            (attempt_id, seq, command, exit_code, duration_ms, output_ref)
          VALUES (?, ?, ?, ?, ?, ?)`,
       )
-      .run(input.attemptId, seq, JSON.stringify(command), result.exitCode, durationMs, outputRef);
-    if (result.exitCode !== 0 || candidateChanged) break;
+      .run(input.attemptId, seq, JSON.stringify(command), exitCode, durationMs, outputRef);
+    if (exitCode !== 0 || candidateChanged) {
+      break;
+    }
   }
 
   return {
