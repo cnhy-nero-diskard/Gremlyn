@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { commitAll, pushHead } from "../src/publish/gitops.js";
+import { commitAll, mergeRemoteHead, pushHead } from "../src/publish/gitops.js";
 import { prepareWorkspace } from "../src/workspace/worktree.js";
 import { git, headSha, isAncestor } from "../src/workspace/gitops.js";
 import { createTempRepo, pushCommit, remoteSha } from "./helpers/gitrepo.js";
@@ -53,6 +53,40 @@ test("commitAll returns null when the workspace has no modifications", async () 
   });
   const commitSha = await commitAll(prepared.path, "nothing to do", AUTHOR);
   assert.equal(commitSha, null);
+});
+
+test("mergeRemoteHead integrates a moved PR head and preserves both commits", async () => {
+  const repo = await createTempRepo();
+  const baseSha = await remoteSha(repo.remotePath, repo.headBranch);
+  const { path: cwd } = await prepareWorkspace({
+    sourcePath: repo.sourcePath,
+    workspaceRoot: repo.workspaceRoot,
+    prNumber: 45,
+    headBranch: repo.headBranch,
+    headSha: baseSha,
+  });
+  writeFileSync(join(cwd, "resolution.txt"), "agent fix\n");
+  const resolutionSha = await commitAll(cwd, "agent work", AUTHOR);
+  const otherClone = join(repo.root, "other-clone");
+  await git(["clone", "--branch", repo.headBranch, repo.remotePath, otherClone]);
+  const movedSha = await pushCommit(
+    otherClone,
+    repo.headBranch,
+    "feature.txt",
+    "updated feature\n",
+    "update feature",
+  );
+
+  assert.deepEqual(await mergeRemoteHead(cwd, repo.headBranch, 1001, AUTHOR), {
+    remoteHeadSha: movedSha,
+    conflicted: false,
+  });
+  assert.equal(
+    (await git(["show", "-s", "--format=%P%n%s%n%an <%ae>"], { cwd })).stdout,
+    `${resolutionSha} ${movedSha}\nMerge remote head ${movedSha} into resolution (comment 1001)\n${AUTHOR.name} <${AUTHOR.email}>`,
+  );
+  assert.equal(readFileSync(join(cwd, "feature.txt"), "utf8"), "updated feature\n");
+  assert.equal(readFileSync(join(cwd, "resolution.txt"), "utf8"), "agent fix\n");
 });
 
 test("a rejected push surfaces as an error and no force-push is attempted", async () => {
