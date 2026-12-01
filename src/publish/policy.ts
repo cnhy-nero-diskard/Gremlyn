@@ -1,7 +1,7 @@
 import type { AgentResult } from "../types.js";
 import type { ValidationOutcome } from "../validate/runner.js";
 import type { WorkspaceInspection } from "../validate/inspection.js";
-import { GitError, remoteHeadSha } from "../workspace/gitops.js";
+import { git, GitError, remoteHeadSha, statusEntries } from "../workspace/gitops.js";
 import {
   commitAll,
   commitIndex,
@@ -76,6 +76,7 @@ export async function publishIfEligible(input: {
   commentId: number;
   author: CommitAuthor;
   signal: AbortSignal;
+  resolveConflict?: (details: { round: number; remoteHeadSha: string }) => Promise<boolean>;
   revalidate: (pendingMerge: boolean) => Promise<PublicationBlockReason | undefined>;
   isPrOpen?: () => Promise<boolean>;
   onCommitted?: (commitSha: string) => void;
@@ -113,36 +114,66 @@ export async function publishIfEligible(input: {
     let observedHead = input.facts.currentHeadSha;
     let reason: RecoveryReason | undefined = blocked;
     let reconcile = reason !== undefined;
+    let conflicted = false;
     for (let round = 1; round <= MAX_PUSH_ATTEMPTS; round += 1) {
       signal.throwIfAborted();
       observedHead = await remoteHeadSha(workspacePath, headBranch);
       signal.throwIfAborted();
-      if (reconcile || observedHead !== expectedHead) {
+      if (conflicted || reconcile || observedHead !== expectedHead) {
         reason ??= "head-changed";
-        input.onRecovery?.("merge started", { round, remoteHeadSha: observedHead, reason });
+        let pendingMerge = true;
+        if (!conflicted) {
+          input.onRecovery?.("merge started", { round, remoteHeadSha: observedHead, reason });
+          signal.throwIfAborted();
+          const merge = await mergeRemoteHead(
+            workspacePath,
+            headBranch,
+            input.commentId,
+            input.author,
+            signal,
+          );
+          expectedHead = merge.remoteHeadSha;
+          observedHead = expectedHead;
+          pendingMerge = merge.state !== "unchanged";
+          conflicted = merge.state === "conflicted";
+          input.onRecovery?.(conflicted ? "merge conflicted" : "merge completed", {
+            round,
+            remoteHeadSha: expectedHead,
+            reason,
+          });
+        }
+
+        if (conflicted) {
+          signal.throwIfAborted();
+          const resolved = await input.resolveConflict?.({ round, remoteHeadSha: expectedHead });
+          signal.throwIfAborted();
+          if (!resolved) continue;
+        }
+
+        input.onRecovery?.("revalidating", { round, remoteHeadSha: expectedHead, reason });
         signal.throwIfAborted();
-        const merge = await mergeRemoteHead(
-          workspacePath,
-          headBranch,
-          input.commentId,
-          input.author,
-          signal,
-        );
-        expectedHead = merge.remoteHeadSha;
-        observedHead = expectedHead;
-        input.onRecovery?.(merge.state === "conflicted" ? "merge conflicted" : "merge completed", {
-          round,
-          remoteHeadSha: observedHead,
-          reason,
-        });
+        const validationBlock = await input.revalidate(pendingMerge);
         signal.throwIfAborted();
-        if (merge.state === "conflicted") return { kind: "blocked", reason };
-        input.onRecovery?.("revalidating", { round, remoteHeadSha: observedHead, reason });
-        signal.throwIfAborted();
-        const validationBlock = await input.revalidate(merge.state === "merged");
-        signal.throwIfAborted();
+        if (
+          conflicted &&
+          (validationBlock === "workspace-conflicted" || validationBlock === "validation-failed")
+        )
+          continue;
         if (validationBlock !== undefined) return { kind: "blocked", reason: validationBlock };
-        if (merge.state === "merged") {
+        if (pendingMerge) {
+          const cwd = workspacePath;
+          const heads = await git(["rev-parse", "HEAD", "MERGE_HEAD"], { cwd }).then(
+            ({ stdout }) => stdout,
+            () => undefined,
+          );
+          const entries = await statusEntries(cwd);
+          signal.throwIfAborted();
+          if (
+            heads !== `${commitSha}\n${expectedHead}` ||
+            entries.some((entry) => !entry.startsWith("??") && entry[1] !== " ")
+          ) {
+            return { kind: "blocked", reason: "workspace-invalid" };
+          }
           commitSha = await commitIndex(
             workspacePath,
             recoveryMergeMessage(expectedHead, input.commentId),
@@ -151,6 +182,7 @@ export async function publishIfEligible(input: {
           input.onCommitted?.(commitSha);
           signal.throwIfAborted();
         }
+        conflicted = false;
         if (input.isPrOpen !== undefined && !(await input.isPrOpen())) {
           signal.throwIfAborted();
           return { kind: "blocked", reason: "pull-request-closed" };
@@ -165,7 +197,7 @@ export async function publishIfEligible(input: {
       }
       signal.throwIfAborted();
       try {
-        await pushHead(workspacePath, headBranch);
+        await pushHead(workspacePath, headBranch, commitSha);
       } catch (error) {
         if (!isNonFastForwardPush(error)) throw error;
         reason ??= "push-rejected";
@@ -182,6 +214,7 @@ export async function publishIfEligible(input: {
       remoteHeadSha: observedHead,
       reason: exhaustedReason,
     });
+    signal.throwIfAborted();
     return { kind: "blocked", reason: exhaustedReason };
   } catch (error) {
     if (signal.aborted)

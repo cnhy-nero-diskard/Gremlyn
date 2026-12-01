@@ -91,11 +91,18 @@ export async function mergeRemoteHead(
  * `--force` flag exists in this invocation, so a rejected push surfaces as a
  * GitError and no history is rewritten.
  */
-export async function pushHead(workspacePath: string, branch: string): Promise<void> {
-  await git(["push", "--porcelain", "origin", `HEAD:refs/heads/${branch}`], {
-    cwd: workspacePath,
-    env: { LC_ALL: "C" },
-  });
+export async function pushHead(
+  workspacePath: string,
+  branch: string,
+  commit = "HEAD",
+): Promise<void> {
+  await git(
+    ["push", "--porcelain", "--no-follow-tags", "origin", `${commit}:refs/heads/${branch}`],
+    {
+      cwd: workspacePath,
+      env: { LC_ALL: "C" },
+    },
+  );
 }
 
 export function isNonFastForwardPush(error: unknown): boolean {

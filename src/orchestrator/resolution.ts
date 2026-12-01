@@ -83,7 +83,11 @@ import {
   type ProviderCatalogSnapshot,
 } from "../agent/provider-catalog.js";
 import { writeAgentOutput } from "../agent/output.js";
-import { buildResolutionPrompt, type InheritedValidationFailure } from "../agent/prompt.js";
+import {
+  buildConflictResolutionPrompt,
+  buildResolutionPrompt,
+  type InheritedValidationFailure,
+} from "../agent/prompt.js";
 import { reconstructReviewContext } from "../context/review.js";
 import { authorizeCommand } from "../gate/authorize.js";
 import type { GitHubClient } from "../github/client.js";
@@ -1979,6 +1983,7 @@ export class ResolutionOrchestrator {
     runStartedAt: number;
     signal: AbortSignal;
     runOnce: (invocation: OpenCodeInvocationState) => Promise<AgentResult>;
+    conflictRecovery: boolean;
     /**
      * Revalidate the captured primary against the actual attempt workspace
      * before EVERY parent invocation (task 3.2). A source-checkout choice that
@@ -1988,11 +1993,15 @@ export class ResolutionOrchestrator {
     beforeInvocation?: () => Promise<void>;
   }): Promise<AgentResult> {
     const { context } = input;
-    const maxInvocations = context.managed !== undefined ? 1 : Math.max(1, this.options.retries);
+    const maxInvocations =
+      input.conflictRecovery || context.managed !== undefined
+        ? 1
+        : Math.max(1, this.options.retries);
     let invocationNumber = 1;
     let result: AgentResult | undefined;
     for (;;) {
       await input.beforeInvocation?.();
+      if (input.conflictRecovery) input.signal.throwIfAborted();
       const invocation = this.beginOpenCodeInvocation({ context, stage: input.stage });
       // Start live observation before the parent spawns; it attaches the root
       // from the run stream and keeps reconciling through settlement below.
@@ -2619,11 +2628,6 @@ export class ResolutionOrchestrator {
       // Follow the agent while it works. Nothing here may fail the attempt:
       // the recorder swallows unparsable lines, and a failed snapshot write is
       // logged rather than thrown — losing visibility is not losing the run.
-      const prompt = buildResolutionPrompt(
-        context,
-        this.options.orchestratorLogin,
-        inheritedFailure,
-      );
       const recorder = new ActivityRecorder(ACTIVITY_LINE_MAPPERS[executor.id]);
       let lastFlush = -Infinity;
       let flushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2660,9 +2664,10 @@ export class ResolutionOrchestrator {
         cancelFlush();
         runAbort.abort();
       };
-      if (signal.aborted) abortRun();
-      else signal.addEventListener("abort", abortRun, { once: true });
-      const runOnce = (invocation?: OpenCodeInvocationState): Promise<AgentResult> =>
+      const runOnce = (
+        prompt: string,
+        invocation?: OpenCodeInvocationState,
+      ): Promise<AgentResult> =>
         executor.run({
           cwd: workspace.path,
           model: input.model,
@@ -2711,61 +2716,73 @@ export class ResolutionOrchestrator {
             else flushTimer = setTimeout(flush, Math.ceil(remaining)).unref();
           },
         });
-      runStartedAt = Date.now();
-      let agentResult: AgentResult;
-      try {
-        if (openCode !== undefined) {
-          agentResult = await this.runTrackedOpenCodeInvocations({
-            context: openCode,
-            stage,
-            jobId,
-            attemptId,
-            configuredTimeoutSec,
-            runStartedAt,
-            signal: runAbort.signal,
-            runOnce,
-            beforeInvocation: async () => {
-              if (openCode!.nativeId !== undefined) {
-                await this.preflightNativeAttempt({
-                  context: openCode!,
-                  agentId: openCode!.nativeId,
-                  signal,
-                  stage,
-                });
-              }
-            },
-          });
-        } else {
-          // Cline bounds retries itself (--retries counts consecutive mistakes
-          // within one session); an executor that cannot do that is bounded here
-          // instead, by re-running the whole invocation up to the same allowance.
-          agentResult = await runOnce();
-          let invocation = 1;
-          const maxInvocations = executor.honorsRetries ? 1 : Math.max(1, this.options.retries);
-          while (
-            invocation < maxInvocations &&
-            !signal.aborted &&
-            !agentResult.timedOut &&
-            agentResult.exitCode !== 0 &&
-            !isTerminalAgentResult(agentResult)
-          ) {
-            invocation += 1;
-            this.options.logger.warn("agent invocation failed, retrying", {
+      const runAgent = async (prompt: string, conflictRecovery = false): Promise<AgentResult> => {
+        activityFinished = false;
+        if (signal.aborted) abortRun();
+        else signal.addEventListener("abort", abortRun, { once: true });
+        runStartedAt = Date.now();
+        let agentResult: AgentResult;
+        try {
+          if (conflictRecovery) runAbort.signal.throwIfAborted();
+          if (openCode !== undefined) {
+            agentResult = await this.runTrackedOpenCodeInvocations({
+              context: openCode,
+              stage,
               jobId,
               attemptId,
-              invocation,
-              maxInvocations,
-              exitCode: agentResult.exitCode,
+              configuredTimeoutSec,
+              runStartedAt,
+              signal: runAbort.signal,
+              runOnce: (invocation) => runOnce(prompt, invocation),
+              conflictRecovery,
+              beforeInvocation: async () => {
+                if (openCode!.nativeId !== undefined) {
+                  await this.preflightNativeAttempt({
+                    context: openCode!,
+                    agentId: openCode!.nativeId,
+                    signal,
+                    stage,
+                  });
+                }
+              },
             });
-            agentResult = await runOnce();
+          } else {
+            // Cline bounds retries itself (--retries counts consecutive mistakes
+            // within one session); an executor that cannot do that is bounded here
+            // instead, by re-running the whole invocation up to the same allowance.
+            agentResult = await runOnce(prompt);
+            let invocation = 1;
+            const maxInvocations =
+              conflictRecovery || executor.honorsRetries ? 1 : Math.max(1, this.options.retries);
+            while (
+              invocation < maxInvocations &&
+              !signal.aborted &&
+              !agentResult.timedOut &&
+              agentResult.exitCode !== 0 &&
+              !isTerminalAgentResult(agentResult)
+            ) {
+              invocation += 1;
+              this.options.logger.warn("agent invocation failed, retrying", {
+                jobId,
+                attemptId,
+                invocation,
+                maxInvocations,
+                exitCode: agentResult.exitCode,
+              });
+              agentResult = await runOnce(prompt);
+            }
           }
+        } finally {
+          activityFinished = true;
+          signal.removeEventListener("abort", abortRun);
+          recorder.finish();
+          flush();
         }
-      } finally {
-        activityFinished = true;
-        signal.removeEventListener("abort", abortRun);
-        recorder.finish();
-        flush();
-      }
+        return agentResult;
+      };
+      const agentResult = await runAgent(
+        buildResolutionPrompt(context, this.options.orchestratorLogin, inheritedFailure),
+      );
       // Reasoning effort is validated per agent at startup, but the CLI enforces
       // it per *model* and accepts an unsupported tier silently. The model's own
       // metadata on the result stream is the only signal, so surface a mismatch
@@ -2812,10 +2829,8 @@ export class ResolutionOrchestrator {
       stage = "validating";
       this.jobs.setStatus(jobId, stage, attemptId);
       await this.reactToStatus(repository, commentId, stage);
-      const validateWorkspace = async (pendingMerge = false) => {
+      const validateWorkspace = async () => {
         this.options.logger.info("validation started", { jobId, attemptId });
-        signal.throwIfAborted();
-        const inspection = await inspectWorkspace(workspace.path, context.headBranch, pendingMerge);
         signal.throwIfAborted();
         const validation = await runValidationCommands({
           commands: repository.validationCommands,
@@ -2830,9 +2845,10 @@ export class ResolutionOrchestrator {
           attemptId,
           succeeded: validation.succeeded,
         });
-        return { inspection, validation };
+        return validation;
       };
-      const { inspection, validation } = await validateWorkspace();
+      const inspection = await inspectWorkspace(workspace.path, context.headBranch);
+      const validation = await validateWorkspace();
 
       stage = "publishing";
       this.jobs.setStatus(jobId, stage, attemptId);
@@ -2840,6 +2856,8 @@ export class ResolutionOrchestrator {
       const readPullRequest = () =>
         this.options.github.getPullRequest(repository.owner, repository.name, prNumber);
       const currentPr = await readPullRequest();
+      let resolvedMergeConflict = false;
+      let conflictData: { remoteHeadSha: string; entries: string[]; hunks: string } | undefined;
       const publication = await publishIfEligible({
         facts: {
           agent: agentResult,
@@ -2847,7 +2865,10 @@ export class ResolutionOrchestrator {
           validation,
           expectedHeadSha: context.headSha,
           currentHeadSha: currentPr.headSha,
-          prOpen: currentPr.state === "open" && !currentPr.merged,
+          prOpen:
+            currentPr.state === "open" &&
+            !currentPr.merged &&
+            currentPr.headBranch === context.headBranch,
         },
         workspacePath: workspace.path,
         headBranch: context.headBranch,
@@ -2860,10 +2881,67 @@ export class ResolutionOrchestrator {
           const pr = await readPullRequest();
           return pr.state === "open" && !pr.merged && pr.headBranch === context.headBranch;
         },
+        resolveConflict: async ({ round, remoteHeadSha }) => {
+          const entries = await unmergedEntries(workspace.path);
+          if (entries.length > 0 || conflictData?.remoteHeadSha !== remoteHeadSha) {
+            const { stdout } = await git(["diff", "--cc", "--no-ext-diff", "--no-textconv", "--"], {
+              cwd: workspace.path,
+            });
+            conflictData = { remoteHeadSha, entries, hunks: this.redact(stdout) };
+          }
+          this.options.logger.info("publication recovery agent re-invocation", {
+            jobId,
+            attemptId,
+            round,
+            remoteHeadSha,
+          });
+          signal.throwIfAborted();
+          if (openCode?.managed !== undefined) {
+            // The previous invocation cleaned its generated files after settling its children.
+            openCode.launched = false;
+            openCode.managedFinalized = false;
+            await this.configureOpenCodeAttempt({
+              context: openCode,
+              jobId,
+              attemptId,
+              agentEnv: agentEnv!,
+              signal,
+              stage,
+            });
+          }
+          const result = await runAgent(
+            buildConflictResolutionPrompt(context, conflictData, this.options.orchestratorLogin),
+            true,
+          );
+          this.options.logger.info("publication recovery agent exited", {
+            jobId,
+            attemptId,
+            round,
+            remoteHeadSha,
+            exitCode: result.exitCode,
+            timedOut: result.timedOut,
+          });
+          const resolved =
+            result.exitCode === 0 && !result.timedOut && !isTerminalAgentResult(result);
+          resolvedMergeConflict ||= resolved;
+          return resolved;
+        },
         revalidate: async (pendingMerge) => {
-          const { inspection, validation } = await validateWorkspace(pendingMerge);
+          const inspection = await inspectWorkspace(
+            workspace.path,
+            context.headBranch,
+            pendingMerge,
+          );
           if (!inspection.ok) return inspection.reason;
+          const validation = await validateWorkspace();
           return validation.succeeded ? undefined : "validation-failed";
+        },
+        onRecovery: (event, details) => {
+          this.options.logger.info(`publication recovery ${event}`, {
+            jobId,
+            attemptId,
+            ...details,
+          });
         },
         onCommitted: (commitSha) => {
           // Recorded before the push is attempted: `commit_sha` set with
@@ -2902,7 +2980,9 @@ export class ResolutionOrchestrator {
         outcome: {
           kind: "success",
           commitSha: publication.commitSha,
-          summary: "Applied the requested review fix.",
+          summary: publication.recovered
+            ? `Recovered by merging the updated PR head${resolvedMergeConflict ? " and resolving merge conflicts" : ""}, then re-running validation.`
+            : "Applied the requested review fix.",
           validationSummary: validation.configured
             ? "configured commands passed"
             : "inspection passed",

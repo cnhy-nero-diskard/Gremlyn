@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { FakeExecutor, type FakeOutcome } from "../src/agent/fake.js";
-import { CONTEXT_END, INHERITED_FAILURE_START } from "../src/agent/prompt.js";
+import { CONFLICT_START, CONTEXT_END, INHERITED_FAILURE_START } from "../src/agent/prompt.js";
 import { FixtureGitHubClient } from "../src/github/fixture.js";
 import { createDefaultCommandRegistry } from "../src/ingest/commands.js";
 import { Logger, type LogFields } from "../src/log/logger.js";
@@ -17,7 +17,14 @@ import { OperatorActionStore } from "../src/store/actions.js";
 import { syncRepositories } from "../src/runtime/repositories.js";
 import type { NormalizedEvent } from "../src/types.js";
 import { adoptionClaimPath, readAdoptionClaim } from "../src/workspace/worktree.js";
-import { currentBranch, git, headSha, statusEntries } from "../src/workspace/gitops.js";
+import {
+  currentBranch,
+  git,
+  headSha,
+  mergeInProgress,
+  statusEntries,
+  unmergedEntries,
+} from "../src/workspace/gitops.js";
 import { createTempRepo, pushCommit, remoteSha } from "./helpers/gitrepo.js";
 
 /**
@@ -53,6 +60,8 @@ async function setup(
     honorsRetries?: boolean;
     delayMs?: number;
     adoptWorktree?: boolean;
+    validationCommands?: string[][];
+    recordLogs?: boolean;
   } = {},
 ) {
   const gitRepo = await createTempRepo();
@@ -76,7 +85,7 @@ async function setup(
       effort: "xhigh",
       enabled: true,
       adoptWorktree: opts.adoptWorktree ?? false,
-      validationCommands: [],
+      validationCommands: opts.validationCommands ?? [],
       allowedModels: ["fixture/model"],
     },
   ]);
@@ -129,7 +138,8 @@ async function setup(
   });
   const operatorActions = new OperatorActionStore(store.db);
   const logger = new CancellingLogger({
-    level: "error",
+    level: opts.recordLogs ? "info" : "error",
+    ...(opts.recordLogs ? { sink: () => {} } : {}),
     secrets: ["fixture-secret"],
     db: store.db,
   });
@@ -202,6 +212,138 @@ async function waitForClaim(path: string): Promise<void> {
 async function completeRetry(data: Fixture, jobId: number) {
   return (await data.orchestrator.retry(jobId)).completed;
 }
+
+function moveHeadDuringAgentRun(data: Fixture, conflict?: "resolve" | "leave") {
+  const originalRun = data.executor.run.bind(data.executor);
+  let movedHead = "";
+  data.executor.run = async (options) => {
+    const result = await originalRun(options);
+    const feature = join(options.cwd, "feature.txt");
+    if (data.executor.runs.length === 1) {
+      if (conflict) writeFileSync(feature, "local review fix\n");
+      movedHead = await pushCommit(
+        data.gitRepo.sourcePath,
+        data.gitRepo.headBranch,
+        "feature.txt",
+        "concurrent update\n",
+        "concurrent update",
+      );
+      const pr = await data.github.getPullRequest("acme", "widgets", 27);
+      data.github.addPullRequest({ ...pr, headSha: movedHead });
+    } else if (conflict === "resolve") {
+      writeFileSync(feature, "local review fix\nconcurrent update\n");
+      await git(["add", "--", "feature.txt"], { cwd: options.cwd });
+    }
+    return result;
+  };
+  return () => movedHead;
+}
+
+test("a conflicted merge reuses the attempt's executor and publishes the validated resolution", async () => {
+  const data = await setup("files-modified", {
+    recordLogs: true,
+    validationCommands: [[process.execPath, "-e", "process.stdout.write('checked')"]],
+  });
+  const movedHead = moveHeadDuringAgentRun(data, "resolve");
+
+  const result = await resolveEvent(data);
+  assert.equal(result.kind, "completed");
+  if (result.kind !== "completed") throw new Error("recovered publication did not finish");
+  const sha = result.value.commitSha;
+  assert.equal(data.executor.runs.length, 2);
+  const [initial, recovery] = data.executor.runs.map((run) => run.options);
+  assert.ok(initial && recovery);
+  for (const key of ["cwd", "dataDir", "model", "provider", "effort", "env"] as const) {
+    assert.equal(recovery[key], initial[key]);
+  }
+  assert.match(recovery.prompt, /Please address this review/);
+  assert.ok(recovery.prompt.includes(CONFLICT_START));
+  assert.match(recovery.prompt, /UU feature\.txt[\s\S]*local review fix[\s\S]*concurrent update/);
+  assert.equal(await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch), sha);
+  const merge = await git(["show", "-s", "--format=%P%n%s", sha], { cwd: initial.cwd });
+  assert.match(
+    merge.stdout,
+    new RegExp(`^[a-f0-9]+ ${movedHead()}\\nMerge remote head .*comment 501`),
+  );
+  assert.equal(
+    readFileSync(join(initial.cwd, "feature.txt"), "utf8"),
+    "local review fix\nconcurrent update\n",
+  );
+  assert.equal(data.github.replies.length, 1);
+  assert.ok(data.github.replies[0]?.body.includes(`Resolved in commit ${sha}`));
+  assert.match(data.github.replies[0]!.body, /Recovered .* resolving merge conflicts/);
+  const attempt = data.store.db.prepare("SELECT id, commit_sha, pushed FROM attempts").get() as {
+    id: number;
+    commit_sha: string;
+    pushed: number;
+  };
+  assert.equal(attempt.commit_sha, sha);
+  assert.equal(attempt.pushed, 1);
+  assert.deepEqual(data.store.db.prepare("SELECT seq FROM validation_runs ORDER BY seq").all(), [
+    { seq: 1 },
+    { seq: 2 },
+  ]);
+  const events = data.store.db
+    .prepare(
+      "SELECT event FROM log_entries WHERE attempt_id = ? AND event LIKE 'publication recovery %' ORDER BY id",
+    )
+    .all(attempt.id);
+  assert.deepEqual(events, [
+    { event: "publication recovery merge started" },
+    { event: "publication recovery merge conflicted" },
+    { event: "publication recovery agent re-invocation" },
+    { event: "publication recovery agent exited" },
+    { event: "publication recovery revalidating" },
+    { event: "publication recovery retry push" },
+  ]);
+  data.store.close();
+});
+
+test("failed validation after a clean merge keeps the remote unchanged", async () => {
+  const data = await setup("files-modified", {
+    validationCommands: [
+      [
+        process.execPath,
+        "-e",
+        `if (require('node:fs').readFileSync('feature.txt', 'utf8').includes('concurrent')) process.exit(1)`,
+      ],
+    ],
+  });
+  const movedHead = moveHeadDuringAgentRun(data);
+  await assert.rejects(() => resolveEvent(data), /validation-failed/);
+  assert.equal(data.executor.runs.length, 1);
+  const attempt = data.store.db.prepare("SELECT * FROM attempts").get() as {
+    failure_reason: string;
+    pushed: number;
+    workspace_path: string;
+  };
+  assert.equal(attempt.failure_reason, "validation-failed");
+  assert.equal(attempt.pushed, 0);
+  assert.equal(await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch), movedHead());
+  assert.equal(await mergeInProgress(attempt.workspace_path), true);
+  const validations = data.store.db
+    .prepare("SELECT exit_code, output_ref FROM validation_runs ORDER BY seq")
+    .all() as { exit_code: number; output_ref: string }[];
+  assert.deepEqual(
+    validations.map((row) => row.exit_code),
+    [0, 1],
+  );
+  assert.equal(new Set(validations.map((row) => row.output_ref)).size, 2);
+  assert.match(data.github.replies[0]!.body, /validation-failed.*No changes were pushed/);
+  data.store.close();
+});
+
+test("unresolved merge conflicts exhaust recovery and are left for inspection", async () => {
+  const data = await setup("files-modified");
+  const movedHead = moveHeadDuringAgentRun(data, "leave");
+  await assert.rejects(() => resolveEvent(data), /head-changed/);
+  assert.equal(data.executor.runs.length, 4);
+  const workspace = data.executor.runs[0]!.options.cwd;
+  assert.deepEqual(await unmergedEntries(workspace), ["UU feature.txt"]);
+  assert.equal(await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch), movedHead());
+  assert.match(data.github.replies[0]!.body, /head-changed.*No changes were pushed/);
+  data.store.close();
+});
 
 test("production lifecycle reconstructs context, validates, pushes, replies, and records the timeline", async () => {
   const data = await setup("files-modified");
