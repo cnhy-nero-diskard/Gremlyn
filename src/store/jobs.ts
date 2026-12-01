@@ -816,6 +816,12 @@ export class JobStore {
       .all(jobId) as AttemptRow[];
   }
 
+  latestAttemptForWorkspace(workspacePath: string): AttemptRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM attempts WHERE workspace_path = ? ORDER BY id DESC LIMIT 1")
+      .get(workspacePath) as AttemptRow | undefined;
+  }
+
   getJob(jobId: number): JobRow {
     const row = this.db.prepare("SELECT * FROM jobs WHERE id = ?").get(jobId) as JobRow | undefined;
     if (!row) throw new Error(`job ${jobId} not found`);

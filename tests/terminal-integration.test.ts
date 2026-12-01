@@ -549,9 +549,9 @@ test("daemon fixture spans queued, running, validating and succeeded with accura
     assert.equal(fixture.orchestrator.cancel(queuedB.jobId), true);
     assert.equal((await queuedB.completed).kind, "cancelled");
 
-    // Capture the validating stage at the "validation started" boundary: the
-    // DB status is committed before that record is emitted, so this is the
-    // exact durable state the dashboard reads at that moment.
+    // Capture both the initial workspace validation and the isolated candidate
+    // validation at their start boundaries; publication is already committed
+    // before the candidate recheck begins.
     const validatingSnapshots: TerminalSnapshot[] = [];
     fixture.logger.onInfo = (eventName) => {
       if (eventName === "validation started") validatingSnapshots.push(terminalSnapshot(fixture));
@@ -559,9 +559,10 @@ test("daemon fixture spans queued, running, validating and succeeded with accura
     gate.resolve(undefined);
     assert.equal((await queuedA.completed).kind, "completed");
 
-    assert.equal(validatingSnapshots.length, 1);
+    assert.equal(validatingSnapshots.length, 2);
     assert.equal(validatingSnapshots[0]!.activeCount, 1);
     assert.equal(validatingSnapshots[0]!.rows[0]?.stage, "validating");
+    assert.equal(validatingSnapshots[1]!.rows[0]?.stage, "publishing");
 
     // The real validation command ran and its durable result is unchanged.
     const validationRun = fixture.store.db

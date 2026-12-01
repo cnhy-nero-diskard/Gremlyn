@@ -1,4 +1,11 @@
-import { existsSync, lstatSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  readFileSync,
+  realpathSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { copyFile, mkdir } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { isLockOwnerAlive } from "../orchestrator/instance-lock.js";
@@ -126,10 +133,6 @@ export async function prepareWorkspace(options: {
   const expectedSha = options.headSha;
   const path = workspacePathFor(workspaceRoot, prNumber);
   let preparedPath = path;
-  // Set when a stray local commit ahead of `expectedSha` was fast-forward
-  // pushed to reconcile the workspace (see below) — the final invariant
-  // check then compares against that new head instead of the stale one.
-  let reconciledSha: string | undefined;
   let adoptionClaim: AdoptionClaimHandle | undefined;
 
   try {
@@ -221,25 +224,13 @@ export async function prepareWorkspace(options: {
       } else {
         const localSha = await headSha(path);
         if (localSha !== expectedSha && (await isAncestor(path, expectedSha, localSha))) {
-          // The workspace already contains everything at `expectedSha` plus at
-          // least one further commit, with an otherwise clean tree — a prior
-          // agent run committed its own fix but never published it (the cause
-          // behind a `no-changes` publish block that then wedges every retry
-          // as `workspace-diverged`). Nothing here is missing or conflicting,
-          // so finishing that publish is a plain fast-forward, never a force
-          // push, and discarding the commit instead would silently throw away
-          // real, already-validated work.
-          try {
-            await git(["push", "origin", `${localSha}:${headBranch}`], { cwd: path });
-          } catch (error) {
-            throw new WorkspaceError(
-              "workspace-diverged",
-              `workspace ${path} at ${localSha} is ahead of expected ${expectedSha} and could not be reconciled: ${
-                error instanceof Error ? error.message : String(error)
-              }`,
-            );
-          }
-          reconciledSha = localSha;
+          // A clean checkout is not proof that its commit passed publication.
+          // Reconciliation needs attempt provenance and validation in the
+          // orchestrator; preparation must never publish it by itself.
+          throw new WorkspaceError(
+            "workspace-diverged",
+            `workspace ${path} at ${localSha} is ahead of expected ${expectedSha}`,
+          );
         } else {
           // Fast-forward only; divergence means stop, not rewrite.
           try {
@@ -255,7 +246,7 @@ export async function prepareWorkspace(options: {
     }
 
     const actualSha = await headSha(preparedPath);
-    if (actualSha !== (reconciledSha ?? expectedSha)) {
+    if (actualSha !== expectedSha) {
       throw new WorkspaceError(
         "workspace-diverged",
         `workspace ${preparedPath} is at ${actualSha}, expected ${expectedSha}`,
@@ -428,7 +419,7 @@ async function assertValidWorktree(path: string): Promise<void> {
   try {
     const inside = await git(["rev-parse", "--is-inside-work-tree"], { cwd: path });
     const top = await git(["rev-parse", "--show-toplevel"], { cwd: path });
-    if (inside.stdout.trim() !== "true" || resolve(top.stdout.trim()) !== resolve(path)) {
+    if (inside.stdout.trim() !== "true" || realpathSync(top.stdout.trim()) !== realpathSync(path)) {
       throw new Error("not worktree root");
     }
   } catch {
@@ -743,8 +734,15 @@ async function hasUsableOrigin(sourcePath: string): Promise<boolean> {
 }
 
 function samePath(left: string, right: string): boolean {
-  const leftResolved = resolve(left);
-  const rightResolved = resolve(right);
+  const normalizePath = (path: string): string => {
+    try {
+      return realpathSync(path);
+    } catch {
+      return resolve(path);
+    }
+  };
+  const leftResolved = normalizePath(left);
+  const rightResolved = normalizePath(right);
   return process.platform === "win32"
     ? leftResolved.toLowerCase() === rightResolved.toLowerCase()
     : leftResolved === rightResolved;

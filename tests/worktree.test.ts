@@ -469,7 +469,7 @@ test("diverged workspace fails specifically and preserves local commits", async 
   assert.equal(readFileSync(join(prepared.path, "local.txt"), "utf8"), "local\n");
 });
 
-test("a clean workspace ahead of the expected head is reconciled by pushing forward", async () => {
+test("preparation never publishes a clean local commit ahead of the expected head", async () => {
   const repo = await createTempRepo();
   const originalSha = await remoteSha(repo.remotePath, repo.headBranch);
   const prepared = await prepareWorkspace({
@@ -489,18 +489,18 @@ test("a clean workspace ahead of the expected head is reconciled by pushing forw
   });
   const aheadSha = await headSha(prepared.path);
 
-  const reconciled = await prepareWorkspace({
-    sourcePath: repo.sourcePath,
-    workspaceRoot: repo.workspaceRoot,
-    prNumber: 15,
-    headBranch: repo.headBranch,
-    headSha: originalSha,
-  });
-
-  assert.equal(reconciled.created, false);
-  assert.equal(reconciled.headSha, aheadSha);
-  assert.equal(await headSha(reconciled.path), aheadSha);
-  assert.equal(await remoteSha(repo.remotePath, repo.headBranch), aheadSha);
+  await assert.rejects(
+    prepareWorkspace({
+      sourcePath: repo.sourcePath,
+      workspaceRoot: repo.workspaceRoot,
+      prNumber: 15,
+      headBranch: repo.headBranch,
+      headSha: originalSha,
+    }),
+    (error: unknown) => error instanceof WorkspaceError && error.reason === "workspace-diverged",
+  );
+  assert.equal(await headSha(prepared.path), aheadSha);
+  assert.equal(await remoteSha(repo.remotePath, repo.headBranch), originalSha);
 });
 
 test("non-worktree workspace fails specifically and preserves contents", async () => {

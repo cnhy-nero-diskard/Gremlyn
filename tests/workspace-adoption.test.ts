@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   prepareWorkspace,
@@ -61,8 +61,8 @@ test("adoption claims a clean foreign checkout and leaves its tree clean", async
   const prepared = await prepareWorkspace(fixture.options);
   try {
     assert.equal(
-      resolve(prepared.path).replaceAll("/", "\\").toLowerCase(),
-      resolve(holder).replaceAll("/", "\\").toLowerCase(),
+      realpathSync(prepared.path).replaceAll("/", "\\").toLowerCase(),
+      realpathSync(holder).replaceAll("/", "\\").toLowerCase(),
     );
     assert.equal(prepared.adopted, true);
     assert.equal(prepared.created, false);

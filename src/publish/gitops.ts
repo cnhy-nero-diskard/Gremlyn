@@ -123,10 +123,21 @@ export async function pushHead(
   return true;
 }
 
+/** Read the pushed ref from the push endpoint, which may differ from fetch origin. */
+export async function pushRemoteHeadSha(workspacePath: string, branch: string): Promise<string> {
+  const url = (
+    await git(["remote", "get-url", "--push", "origin"], { cwd: workspacePath })
+  ).stdout.trim();
+  const { stdout } = await git(["ls-remote", "--exit-code", url, `refs/heads/${branch}`], {
+    cwd: workspacePath,
+  });
+  return stdout.split("\t", 1)[0]!;
+}
+
 export function isNonFastForwardPush(error: unknown): boolean {
   return (
     error instanceof GitError &&
-    /^!\t[^\t\n]+\t\[rejected\] \((?:non-fast-forward|fetch first|stale info)\)$/mu.test(
+    /^!\t[^\t\n]+\t(?:\[rejected\] \((?:non-fast-forward|fetch first|stale info)\)|\[remote rejected\] \((?:failed to update ref|incorrect old value provided)\))$/mu.test(
       error.stdout,
     )
   );

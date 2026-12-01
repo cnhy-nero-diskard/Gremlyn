@@ -188,7 +188,15 @@ test("a successful agent with no changes publishes nothing", async () => {
     },
     workspacePath: prepared.path,
     headBranch: repo.headBranch,
-    revalidate: async () => assert.fail("initial publication must not revalidate"),
+    revalidate: async (pendingMerge, candidatePath) => {
+      assert.equal(pendingMerge, false);
+      assert.ok(candidatePath);
+      assert.equal(
+        (await git(["show", "HEAD:resolution.txt"], { cwd: candidatePath })).stdout,
+        "fixed",
+      );
+      return undefined;
+    },
     commentId: 77,
     author: AUTHOR,
     signal: new AbortController().signal,
@@ -217,7 +225,15 @@ test("eligible work gets an attributable deterministic commit recorded by the ca
     },
     workspacePath: prepared.path,
     headBranch: repo.headBranch,
-    revalidate: async () => assert.fail("initial publication must not revalidate"),
+    revalidate: async (pendingMerge, candidatePath) => {
+      assert.equal(pendingMerge, false);
+      assert.ok(candidatePath);
+      assert.equal(
+        (await git(["show", "HEAD:resolution.txt"], { cwd: candidatePath })).stdout,
+        "fixed",
+      );
+      return undefined;
+    },
     commentId: 808,
     author: AUTHOR,
     signal: new AbortController().signal,
@@ -351,7 +367,10 @@ test("a failed push still leaves the commit it was pushing recorded and unpushed
       },
       workspacePath: prepared.path,
       headBranch: repo.headBranch,
-      revalidate: async () => assert.fail("a transport failure must not revalidate"),
+      revalidate: async (_pendingMerge, candidatePath) => {
+        assert.ok(candidatePath);
+        return undefined;
+      },
       commentId: 67,
       author: AUTHOR,
       signal: new AbortController().signal,

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   commitAll,
@@ -150,6 +150,7 @@ async function preparePublicationAt(
   repo: Awaited<ReturnType<typeof createTempRepo>>,
   prNumber: number,
   base: string,
+  seedFiles?: readonly string[],
 ) {
   const { path: cwd } = await prepareWorkspace({
     sourcePath: repo.sourcePath,
@@ -157,6 +158,7 @@ async function preparePublicationAt(
     prNumber,
     headBranch: repo.headBranch,
     headSha: base,
+    ...(seedFiles === undefined ? {} : { seedFiles }),
   });
   return {
     repo,
@@ -344,7 +346,10 @@ test("a deleted branch during the initial push cannot be recreated", async () =>
 
   const result = await publishIfEligible({
     ...input,
-    revalidate: async () => assert.fail("initial publication must not revalidate"),
+    revalidate: async (_pendingMerge, candidatePath) => {
+      assert.ok(candidatePath);
+      return undefined;
+    },
   });
 
   assert.deepEqual(result, { kind: "blocked", reason: "target-branch-deleted" });
@@ -381,6 +386,84 @@ test("a branch deleted between recovery probe and retry push is not recreated", 
   assert.equal(deleted, true);
   await assert.rejects(remoteSha(repo.remotePath, repo.headBranch));
   assert.equal(await isAncestor(cwd, movedSha, await headSha(cwd)), true);
+});
+
+test("a receive-side ref race is recovered only after observing the advanced head", async () => {
+  const { repo, cwd, input } = await preparePublication(55);
+  writeFileSync(join(cwd, "resolution.txt"), "agent fix\n");
+  const raceClone = join(repo.root, "race-clone");
+  await git(["clone", "--branch", repo.headBranch, repo.remotePath, raceClone]);
+  writeFileSync(join(raceClone, "race.txt"), "receiver advanced\n");
+  await git(["add", "race.txt"], { cwd: raceClone });
+  await git(
+    [
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "-m",
+      "receiver advance",
+    ],
+    { cwd: raceClone },
+  );
+  const racedSha = await headSha(raceClone);
+  await git(["push", "origin", `HEAD:refs/heads/race-object`], { cwd: raceClone });
+  const hooks = join(repo.root, "receive-hooks");
+  mkdirSync(hooks);
+  const marker = join(repo.root, "receive-hook-ran");
+  writeFileSync(
+    join(hooks, "pre-receive"),
+    `#!/bin/sh\nif [ ! -e '${marker}' ]; then git_dir=$(git rev-parse --git-dir); printf '%s\\n' '${racedSha}' > "$git_dir/refs/heads/${repo.headBranch}"; touch '${marker}'; fi\n`,
+    { mode: 0o755 },
+  );
+  await git(["--git-dir", repo.remotePath, "config", "core.hooksPath", hooks]);
+
+  const revalidationModes: boolean[] = [];
+  const result = await publishIfEligible({
+    ...input,
+    revalidate: async (pendingMerge, candidatePath) => {
+      assert.ok(candidatePath);
+      revalidationModes.push(pendingMerge);
+      return undefined;
+    },
+  });
+
+  assert.deepEqual(result, {
+    kind: "published",
+    commitSha: await headSha(cwd),
+    recovered: true,
+  });
+  assert.deepEqual(revalidationModes, [false, true]);
+  assert.equal(await remoteSha(repo.remotePath, repo.headBranch), await headSha(cwd));
+  assert.equal((await git(["show", "HEAD:race.txt"], { cwd })).stdout, "receiver advanced");
+});
+
+test("a genuine pre-receive hook rejection remains terminal", async () => {
+  const { repo, cwd, input } = await preparePublication(58);
+  writeFileSync(join(cwd, "resolution.txt"), "agent fix\n");
+  const hooks = join(repo.root, "rejecting-hooks");
+  mkdirSync(hooks);
+  writeFileSync(join(hooks, "pre-receive"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  await git(["--git-dir", repo.remotePath, "config", "core.hooksPath", hooks]);
+  let recoveryStarted = false;
+
+  await assert.rejects(
+    publishIfEligible({
+      ...input,
+      revalidate: async () => undefined,
+      onRecovery: (event) => {
+        if (event === "merge started") recoveryStarted = true;
+      },
+    }),
+    (error: unknown) => {
+      assert.equal(isNonFastForwardPush(error), false);
+      return true;
+    },
+  );
+
+  assert.equal(recoveryStarted, false);
+  assert.equal(await remoteSha(repo.remotePath, repo.headBranch), input.facts.expectedHeadSha);
 });
 
 test("recovery exhaustion keeps the merge and unmerged entries intact", async () => {
@@ -434,9 +517,10 @@ test("a commit hook cannot change the tree after recovery validation", async () 
   const result = await publishIfEligible({
     ...input,
     facts: { ...input.facts, currentHeadSha: movedSha },
-    revalidate: async (pendingMerge) => {
+    revalidate: async (pendingMerge, candidatePath) => {
       assert.equal(pendingMerge, true);
-      validatedTree = (await git(["write-tree"], { cwd })).stdout.trim();
+      assert.ok(candidatePath);
+      validatedTree = (await git(["write-tree"], { cwd: candidatePath })).stdout.trim();
       return undefined;
     },
     onRecovery: (event) => {
@@ -452,38 +536,108 @@ test("a commit hook cannot change the tree after recovery validation", async () 
   assert.equal(await remoteSha(repo.remotePath, repo.headBranch), movedSha);
 });
 
-test("untracked helpers used by recovery validation block an incomplete candidate tree", async () => {
+test("a validator cannot consume an untracked helper outside the candidate tree", async () => {
   const { repo, cwd, input } = await preparePublication(53);
   const movedSha = await pushCommit(
     repo.sourcePath,
     repo.headBranch,
-    "feature.txt",
-    "remote version\n",
+    "concurrent.txt",
+    "remote update\n",
     "remote update",
   );
-  writeFileSync(join(cwd, "feature.txt"), 'import "./helper.js";\n');
+  writeFileSync(join(cwd, "resolution.txt"), 'import "./helper.js";\n');
 
   const result = await publishIfEligible({
     ...input,
     facts: { ...input.facts, currentHeadSha: movedSha },
-    resolveConflict: async () => {
-      writeFileSync(join(cwd, "feature.txt"), 'import "./helper.js";\n');
-      await git(["add", "feature.txt"], { cwd });
-      writeFileSync(join(cwd, "helper.js"), "export const helper = true;\n");
-      return true;
+    revalidate: async (_pendingMerge, candidatePath) => {
+      assert.ok(candidatePath);
+      assert.match(readFileSync(join(candidatePath, "resolution.txt"), "utf8"), /helper\.js/u);
+      assert.equal(existsSync(join(candidatePath, "helper.js")), false);
+      try {
+        readFileSync(join(candidatePath, "helper.js"), "utf8");
+        unlinkSync(join(candidatePath, "helper.js"));
+        return undefined;
+      } catch {
+        return "validation-failed";
+      }
     },
-    revalidate: async () => {
-      assert.match(readFileSync(join(cwd, "feature.txt"), "utf8"), /helper\.js/u);
-      assert.equal(readFileSync(join(cwd, "helper.js"), "utf8"), "export const helper = true;\n");
-      return undefined;
+    onRecovery: (event) => {
+      if (event === "merge completed") {
+        writeFileSync(join(cwd, "helper.js"), "export const helper = true;\n");
+      }
     },
   });
 
-  assert.deepEqual(result, { kind: "blocked", reason: "workspace-invalid" });
+  assert.deepEqual(result, { kind: "blocked", reason: "validation-failed" });
   assert.equal(await mergeInProgress(cwd), true);
+  assert.equal(existsSync(join(cwd, "helper.js")), true);
   assert.equal(
     (await statusEntries(cwd)).some((entry) => entry.startsWith("?? helper.js")),
     true,
   );
   assert.equal(await remoteSha(repo.remotePath, repo.headBranch), movedSha);
+});
+
+test("an ignored source helper is absent from isolated recovery validation", async () => {
+  const repo = await createTempRepo();
+  const base = await pushCommit(
+    repo.sourcePath,
+    repo.headBranch,
+    ".gitignore",
+    "helper.js\n",
+    "ignore local helper",
+  );
+  const { cwd, input } = await preparePublicationAt(repo, 56, base);
+  const movedSha = await pushCommit(
+    repo.sourcePath,
+    repo.headBranch,
+    "concurrent.txt",
+    "remote update\n",
+    "remote update",
+  );
+  writeFileSync(join(cwd, "resolution.txt"), 'import "./helper.js";\n');
+  writeFileSync(join(cwd, "helper.js"), "export const helper = true;\n");
+
+  const result = await publishIfEligible({
+    ...input,
+    facts: { ...input.facts, currentHeadSha: movedSha },
+    revalidate: async (_pendingMerge, candidatePath) => {
+      assert.ok(candidatePath);
+      assert.equal(existsSync(join(candidatePath, "helper.js")), false);
+      return "validation-failed";
+    },
+  });
+
+  assert.deepEqual(result, { kind: "blocked", reason: "validation-failed" });
+  assert.equal(existsSync(join(cwd, "helper.js")), true);
+  assert.equal(await remoteSha(repo.remotePath, repo.headBranch), movedSha);
+});
+
+test("candidate validation preserves explicitly configured ignored seed files", async () => {
+  const repo = await createTempRepo();
+  const base = await pushCommit(
+    repo.sourcePath,
+    repo.headBranch,
+    ".gitignore",
+    ".env\n",
+    "ignore local config",
+  );
+  writeFileSync(join(repo.sourcePath, ".env"), "SDK_HOME=/configured\n");
+  const { cwd, input } = await preparePublicationAt(repo, 57, base, [".env"]);
+  writeFileSync(join(cwd, "resolution.txt"), "eligible\n");
+
+  const result = await publishIfEligible({
+    ...input,
+    seedFiles: [".env"],
+    revalidate: async (_pendingMerge, candidatePath) => {
+      assert.ok(candidatePath);
+      assert.equal(readFileSync(join(candidatePath, ".env"), "utf8"), "SDK_HOME=/configured\n");
+      return undefined;
+    },
+  });
+
+  assert.equal(result.kind, "published");
+  assert.equal(await remoteSha(repo.remotePath, repo.headBranch), result.commitSha);
+  assert.equal(existsSync(join(cwd, ".env")), true);
 });
