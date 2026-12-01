@@ -2,7 +2,14 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { commitAll, mergeRemoteHead, pushHead } from "../src/publish/gitops.js";
+import {
+  commitAll,
+  commitIndex,
+  isNonFastForwardPush,
+  mergeRemoteHead,
+  pushHead,
+  recoveryMergeMessage,
+} from "../src/publish/gitops.js";
 import { prepareWorkspace } from "../src/workspace/worktree.js";
 import { git, headSha, isAncestor } from "../src/workspace/gitops.js";
 import { createTempRepo, pushCommit, remoteSha } from "./helpers/gitrepo.js";
@@ -79,8 +86,10 @@ test("mergeRemoteHead integrates a moved PR head and preserves both commits", as
 
   assert.deepEqual(await mergeRemoteHead(cwd, repo.headBranch, 1001, AUTHOR), {
     remoteHeadSha: movedSha,
-    conflicted: false,
+    state: "merged",
   });
+  assert.equal(await headSha(cwd), resolutionSha);
+  await commitIndex(cwd, recoveryMergeMessage(movedSha, 1001), AUTHOR);
   assert.equal(
     (await git(["show", "-s", "--format=%P%n%s%n%an <%ae>"], { cwd })).stdout,
     `${resolutionSha} ${movedSha}\nMerge remote head ${movedSha} into resolution (comment 1001)\n${AUTHOR.name} <${AUTHOR.email}>`,
@@ -111,7 +120,7 @@ test("a rejected push surfaces as an error and no force-push is attempted", asyn
     "racing commit",
   );
 
-  await assert.rejects(pushHead(prepared.path, repo.headBranch));
+  await assert.rejects(pushHead(prepared.path, repo.headBranch), isNonFastForwardPush);
 
   // The remote head is the racing commit, unchanged — no rewrite happened.
   assert.equal(await remoteSha(repo.remotePath, repo.headBranch), newerSha);

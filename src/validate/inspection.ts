@@ -16,6 +16,7 @@ export type WorkspaceInspection =
 export async function inspectWorkspace(
   workspacePath: string,
   expectedBranch: string,
+  allowPendingMerge = false,
 ): Promise<WorkspaceInspection> {
   let modified = false;
   let branch: string | null = null;
@@ -32,7 +33,7 @@ export async function inspectWorkspace(
     }
     if (
       (await unmergedEntries(workspacePath)).length > 0 ||
-      (await mergeInProgress(workspacePath))
+      (!allowPendingMerge && (await mergeInProgress(workspacePath)))
     ) {
       return { ok: false, modified, branch, reason: "workspace-conflicted" };
     }

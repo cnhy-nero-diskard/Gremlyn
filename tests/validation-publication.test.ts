@@ -188,6 +188,7 @@ test("a successful agent with no changes publishes nothing", async () => {
     },
     workspacePath: prepared.path,
     headBranch: repo.headBranch,
+    revalidate: async () => assert.fail("initial publication must not revalidate"),
     commentId: 77,
     author: AUTHOR,
     signal: new AbortController().signal,
@@ -216,6 +217,7 @@ test("eligible work gets an attributable deterministic commit recorded by the ca
     },
     workspacePath: prepared.path,
     headBranch: repo.headBranch,
+    revalidate: async () => assert.fail("initial publication must not revalidate"),
     commentId: 808,
     author: AUTHOR,
     signal: new AbortController().signal,
@@ -256,6 +258,7 @@ test("a cancel before the commit publishes nothing even when every precondition 
     },
     workspacePath: prepared.path,
     headBranch: repo.headBranch,
+    revalidate: async () => assert.fail("cancelled publication must not revalidate"),
     commentId: 65,
     author: AUTHOR,
     signal: controller.signal,
@@ -293,6 +296,7 @@ test("a cancel between the commit and the push keeps the commit and records it u
     },
     workspacePath: prepared.path,
     headBranch: repo.headBranch,
+    revalidate: async () => assert.fail("cancelled publication must not revalidate"),
     commentId: 66,
     author: AUTHOR,
     signal: controller.signal,
@@ -333,15 +337,9 @@ test("a failed push still leaves the commit it was pushing recorded and unpushed
     headSha: sha,
   });
   writeFileSync(join(prepared.path, "resolution.txt"), "fixed\n");
-  // The branch moves on the remote after preparation, so a non-force push of
-  // this workspace's HEAD is rejected.
-  await pushCommit(
-    repo.sourcePath,
-    repo.headBranch,
-    "elsewhere.txt",
-    "concurrent\n",
-    "concurrent commit",
-  );
+  await git(["config", "remote.origin.pushurl", join(repo.root, "unreachable.git")], {
+    cwd: prepared.path,
+  });
   const { store, jobs, attemptId } = createAttempt();
   await assert.rejects(() =>
     publishIfEligible({
@@ -353,6 +351,7 @@ test("a failed push still leaves the commit it was pushing recorded and unpushed
       },
       workspacePath: prepared.path,
       headBranch: repo.headBranch,
+      revalidate: async () => assert.fail("a transport failure must not revalidate"),
       commentId: 67,
       author: AUTHOR,
       signal: new AbortController().signal,
@@ -365,6 +364,46 @@ test("a failed push still leaves the commit it was pushing recorded and unpushed
   assert.equal(attempt.commit_sha, await headSha(prepared.path));
   assert.equal(attempt.pushed, 0);
   store.close();
+});
+
+test("moving the head after every revalidation exhausts recovery without a push", async () => {
+  const repo = await createTempRepo();
+  const baseSha = await remoteSha(repo.remotePath, repo.headBranch);
+  const { path: cwd } = await prepareWorkspace({
+    sourcePath: repo.sourcePath,
+    workspaceRoot: repo.workspaceRoot,
+    prNumber: 68,
+    headBranch: repo.headBranch,
+    headSha: baseSha,
+  });
+  writeFileSync(join(cwd, "resolution.txt"), "agent fix\n");
+  const otherClone = join(repo.root, "other-clone");
+  await git(["clone", "--branch", repo.headBranch, repo.remotePath, otherClone]);
+  let moves = 0;
+  const moveHead = async () => {
+    moves += 1;
+    await git(["fetch", "origin"], { cwd: otherClone });
+    await git(["merge", "--ff-only", `origin/${repo.headBranch}`], { cwd: otherClone });
+    return pushCommit(otherClone, repo.headBranch, "concurrent.txt", `${moves}\n`, `move ${moves}`);
+  };
+  const movedSha = await moveHead();
+  let lastRemoteSha = movedSha;
+  const result = await publishIfEligible({
+    facts: { ...passingFacts(), expectedHeadSha: baseSha, currentHeadSha: movedSha },
+    workspacePath: cwd,
+    headBranch: repo.headBranch,
+    commentId: 68,
+    author: AUTHOR,
+    signal: new AbortController().signal,
+    revalidate: async () => {
+      lastRemoteSha = await moveHead();
+      return undefined;
+    },
+  });
+  assert.deepEqual(result, { kind: "blocked", reason: "head-changed" });
+  assert.equal(moves, 4);
+  assert.equal(await remoteSha(repo.remotePath, repo.headBranch), lastRemoteSha);
+  await assert.rejects(git(["show", `${lastRemoteSha}:resolution.txt`], { cwd: otherClone }));
 });
 
 test("outcome replies distinguish success, failure, and decline without transcripts or secrets", () => {

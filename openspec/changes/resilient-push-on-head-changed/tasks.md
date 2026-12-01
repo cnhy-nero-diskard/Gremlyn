@@ -1,8 +1,8 @@
 ## 1. Push-resilience core
 
 - [x] 1.1 Add fetch + merge-in helper to `src/publish/gitops.ts` (argv-array `fetch` + `merge origin/<branch>`, deterministic merge message, conflict detection via `unmergedEntries`/`mergeInProgress`) and verify with a temp-repo test where the remote moved and merges cleanly.
-- [ ] 1.2 Extend `publishIfEligible` in `src/publish/policy.ts` with the bounded loop (3 push attempts, fresh head check per iteration, `recovered` flag, exhaustion returns `head-changed`/`push-rejected`) and verify the existing `validation-publication` precondition tests still pass plus a new retry-exhaustion test fails with the original reason and no force-push.
-- [ ] 1.3 Add cancellation checkpoints before each merge, re-validation, and retry push (cancel stays distinguishable from a block) and verify both cancel-before-commit and cancel-between-commit-and-push tests still record `cancelled` with no push.
+- [x] 1.2 Extend `publishIfEligible` in `src/publish/policy.ts` with the bounded loop (3 push attempts, fresh head check per iteration, `recovered` flag, exhaustion returns `head-changed`/`push-rejected`) and verify the existing `validation-publication` precondition tests still pass plus a new retry-exhaustion test fails with the original reason and no force-push.
+- [x] 1.3 Add cancellation checkpoints before each merge, re-validation, and retry push (cancel stays distinguishable from a block) and verify both cancel-before-commit and cancel-between-commit-and-push tests still record `cancelled` with no push.
 
 ## 2. Agent conflict resolution
 

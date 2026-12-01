@@ -9,6 +9,7 @@ import {
   headSha,
   isAncestor,
   mergeInProgress,
+  remoteHeadSha,
   statusEntries,
   unmergedEntries,
 } from "./gitops.js";
@@ -282,15 +283,11 @@ export async function verifyRemoteHead(options: {
   headBranch: string;
   expectedSha: string;
 }): Promise<void> {
-  const { stdout } = await git(
-    ["ls-remote", "--exit-code", "origin", `refs/heads/${options.headBranch}`],
-    { cwd: options.workspacePath },
-  );
-  const actualSha = stdout.trim().split(/\s+/u)[0];
+  const actualSha = await remoteHeadSha(options.workspacePath, options.headBranch);
   if (actualSha !== options.expectedSha) {
     throw new WorkspaceError(
       "head-changed",
-      `pull request head changed from ${options.expectedSha} to ${actualSha ?? "unknown"}`,
+      `pull request head changed from ${options.expectedSha} to ${actualSha}`,
     );
   }
 }

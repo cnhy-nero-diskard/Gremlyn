@@ -74,6 +74,10 @@ export async function runValidationCommands(input: {
   const outputDir = join(input.dataDir, "validation");
   mkdirSync(outputDir, { recursive: true });
   const runs: ValidationRun[] = [];
+  const previous = input.db
+    ?.prepare("SELECT MAX(seq) AS seq FROM validation_runs WHERE attempt_id = ?")
+    .get(input.attemptId) as { seq: number | null } | undefined;
+  const previousSeq = previous?.seq ?? 0;
 
   for (const [index, command] of input.commands.entries()) {
     const [executable, ...args] = command;
@@ -81,7 +85,7 @@ export async function runValidationCommands(input: {
     const started = performance.now();
     const result = await runner(executable, args, { cwd: input.cwd, shell: false });
     const durationMs = Math.max(0, Math.round(performance.now() - started));
-    const seq = index + 1;
+    const seq = previousSeq + index + 1;
     const outputRef = join(outputDir, `attempt-${input.attemptId}-${seq}.json`);
     writeFileSync(
       outputRef,

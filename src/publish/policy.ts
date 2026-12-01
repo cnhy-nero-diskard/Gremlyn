@@ -1,7 +1,16 @@
 import type { AgentResult } from "../types.js";
 import type { ValidationOutcome } from "../validate/runner.js";
 import type { WorkspaceInspection } from "../validate/inspection.js";
-import { commitAll, pushHead, type CommitAuthor } from "./gitops.js";
+import { GitError, remoteHeadSha } from "../workspace/gitops.js";
+import {
+  commitAll,
+  commitIndex,
+  isNonFastForwardPush,
+  mergeRemoteHead,
+  pushHead,
+  recoveryMergeMessage,
+  type CommitAuthor,
+} from "./gitops.js";
 
 export type PublicationBlockReason =
   | "agent-timeout"
@@ -12,6 +21,8 @@ export type PublicationBlockReason =
   | "workspace-conflicted"
   | "validation-failed"
   | "head-changed"
+  | "push-rejected"
+  | "target-branch-deleted"
   | "pull-request-closed";
 
 export interface PublicationFacts {
@@ -41,37 +52,23 @@ export function resolutionCommitMessage(commentId: number): string {
   return `Resolve review feedback (comment ${commentId})`;
 }
 
-/**
- * The three things publication can do. `cancelled` is deliberately not a
- * `blocked` reason: a cancel is an operator decision, not a judgement about the
- * work, and the two must stay distinguishable in the attempt record and in
- * anything reported to the pull request. `commitSha` is present exactly when
- * the cancel landed after the commit was created.
- */
 export type PublicationResult =
   | { kind: "blocked"; reason: PublicationBlockReason }
   | { kind: "cancelled"; commitSha?: string }
-  | { kind: "published"; commitSha: string };
+  | { kind: "published"; commitSha: string; recovered: boolean };
 
-/**
- * Commit and non-force push only after every independent precondition passes.
- *
- * Cancellation is observed independently of those preconditions, at the two
- * boundaries between operations: before the commit exists, and after it exists
- * but before it leaves the machine. That second checkpoint is the reason the
- * signal is threaded in here rather than checked around this call — the
- * commit→push boundary exists only inside this function, and by the time the
- * call returns the push has already happened.
- *
- * The guarantee is about boundaries, not instants: no push *begins* once
- * cancellation has been observed. A cancel arriving while `commitAll` or
- * `pushHead` is already running is not pre-empted; killing a git subprocess
- * mid-operation is a separate question about subprocess lifetimes.
- *
- * `onCommitted` fires the moment the commit exists, before any push is
- * attempted, so the caller can record a commit that may never leave the
- * workspace — cancelled here, or lost to a failing push.
- */
+const MAX_PUSH_ATTEMPTS = 3;
+
+type RecoveryReason = "head-changed" | "push-rejected";
+type RecoveryEvent =
+  | "merge started"
+  | "merge completed"
+  | "merge conflicted"
+  | "revalidating"
+  | "retry push"
+  | "exhausted";
+
+/** Commit once, then reconcile and revalidate a moving head within the push bound. */
 export async function publishIfEligible(input: {
   facts: PublicationFacts;
   workspacePath: string;
@@ -79,20 +76,119 @@ export async function publishIfEligible(input: {
   commentId: number;
   author: CommitAuthor;
   signal: AbortSignal;
+  revalidate: (pendingMerge: boolean) => Promise<PublicationBlockReason | undefined>;
+  isPrOpen?: () => Promise<boolean>;
   onCommitted?: (commitSha: string) => void;
+  onRecovery?: (
+    event: RecoveryEvent,
+    details: {
+      round: number;
+      remoteHeadSha: string;
+      reason: RecoveryReason;
+    },
+  ) => void;
 }): Promise<PublicationResult> {
+  const { workspacePath, headBranch, signal } = input;
   const blocked = publicationBlockReason(input.facts);
-  if (blocked !== undefined) return { kind: "blocked", reason: blocked };
-  if (input.signal.aborted) return { kind: "cancelled" };
-  const commitSha = await commitAll(
-    input.workspacePath,
-    resolutionCommitMessage(input.commentId),
-    input.author,
-  );
-  if (commitSha === null) return { kind: "blocked", reason: "no-changes" };
-  input.onCommitted?.(commitSha);
-  // Last point at which the commit is still private to this workspace.
-  if (input.signal.aborted) return { kind: "cancelled", commitSha };
-  await pushHead(input.workspacePath, input.headBranch);
-  return { kind: "published", commitSha };
+  if (blocked !== undefined && blocked !== "head-changed")
+    return { kind: "blocked", reason: blocked };
+  if (!input.facts.prOpen) return { kind: "blocked", reason: "pull-request-closed" };
+
+  let commitSha: string | undefined;
+  try {
+    signal.throwIfAborted();
+    const initialCommit = await commitAll(
+      workspacePath,
+      resolutionCommitMessage(input.commentId),
+      input.author,
+    );
+    if (initialCommit === null) {
+      signal.throwIfAborted();
+      return { kind: "blocked", reason: "no-changes" };
+    }
+    commitSha = initialCommit;
+    input.onCommitted?.(commitSha);
+
+    let expectedHead = input.facts.expectedHeadSha;
+    let observedHead = input.facts.currentHeadSha;
+    let reason: RecoveryReason | undefined = blocked;
+    let reconcile = reason !== undefined;
+    for (let round = 1; round <= MAX_PUSH_ATTEMPTS; round += 1) {
+      signal.throwIfAborted();
+      observedHead = await remoteHeadSha(workspacePath, headBranch);
+      signal.throwIfAborted();
+      if (reconcile || observedHead !== expectedHead) {
+        reason ??= "head-changed";
+        input.onRecovery?.("merge started", { round, remoteHeadSha: observedHead, reason });
+        signal.throwIfAborted();
+        const merge = await mergeRemoteHead(
+          workspacePath,
+          headBranch,
+          input.commentId,
+          input.author,
+          signal,
+        );
+        expectedHead = merge.remoteHeadSha;
+        observedHead = expectedHead;
+        input.onRecovery?.(merge.state === "conflicted" ? "merge conflicted" : "merge completed", {
+          round,
+          remoteHeadSha: observedHead,
+          reason,
+        });
+        signal.throwIfAborted();
+        if (merge.state === "conflicted") return { kind: "blocked", reason };
+        input.onRecovery?.("revalidating", { round, remoteHeadSha: observedHead, reason });
+        signal.throwIfAborted();
+        const validationBlock = await input.revalidate(merge.state === "merged");
+        signal.throwIfAborted();
+        if (validationBlock !== undefined) return { kind: "blocked", reason: validationBlock };
+        if (merge.state === "merged") {
+          commitSha = await commitIndex(
+            workspacePath,
+            recoveryMergeMessage(expectedHead, input.commentId),
+            input.author,
+          );
+          input.onCommitted?.(commitSha);
+          signal.throwIfAborted();
+        }
+        if (input.isPrOpen !== undefined && !(await input.isPrOpen())) {
+          signal.throwIfAborted();
+          return { kind: "blocked", reason: "pull-request-closed" };
+        }
+        reconcile = false;
+        observedHead = await remoteHeadSha(workspacePath, headBranch);
+        if (observedHead !== expectedHead) continue;
+      }
+
+      if (reason !== undefined) {
+        input.onRecovery?.("retry push", { round, remoteHeadSha: observedHead, reason });
+      }
+      signal.throwIfAborted();
+      try {
+        await pushHead(workspacePath, headBranch);
+      } catch (error) {
+        if (!isNonFastForwardPush(error)) throw error;
+        reason ??= "push-rejected";
+        reconcile = true;
+        continue;
+      }
+      return { kind: "published", commitSha, recovered: reason !== undefined };
+    }
+
+    signal.throwIfAborted();
+    const exhaustedReason = reason ?? "head-changed";
+    input.onRecovery?.("exhausted", {
+      round: MAX_PUSH_ATTEMPTS,
+      remoteHeadSha: observedHead,
+      reason: exhaustedReason,
+    });
+    return { kind: "blocked", reason: exhaustedReason };
+  } catch (error) {
+    if (signal.aborted)
+      return commitSha === undefined ? { kind: "cancelled" } : { kind: "cancelled", commitSha };
+    if (error instanceof GitError && error.args[0] === "ls-remote" && error.exitCode === 2) {
+      return { kind: "blocked", reason: "target-branch-deleted" };
+    }
+    throw error;
+  }
 }

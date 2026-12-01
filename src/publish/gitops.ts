@@ -1,5 +1,6 @@
 import {
   git,
+  GitError,
   headSha,
   mergeInProgress,
   statusEntries,
@@ -29,6 +30,15 @@ export async function commitAll(
 ): Promise<string | null> {
   if ((await statusEntries(workspacePath)).length === 0) return null;
   await git(["add", "-A"], { cwd: workspacePath });
+  return commitIndex(workspacePath, message, author);
+}
+
+/** Commit the index without staging other changes left by validation. */
+export async function commitIndex(
+  workspacePath: string,
+  message: string,
+  author: CommitAuthor,
+): Promise<string> {
   await git(
     ["-c", `user.name=${author.name}`, "-c", `user.email=${author.email}`, "commit", "-m", message],
     { cwd: workspacePath },
@@ -40,16 +50,18 @@ export function recoveryMergeMessage(remoteHeadSha: string, commentId: number): 
   return `Merge remote head ${remoteHeadSha} into resolution (comment ${commentId})`;
 }
 
-/** Fetch the PR head and merge that exact revision, preserving any conflict for resolution. */
+/** Fetch and merge the PR head, leaving the merge pending until it passes validation. */
 export async function mergeRemoteHead(
   workspacePath: string,
   branch: string,
   commentId: number,
   author: CommitAuthor,
-): Promise<{ remoteHeadSha: string; conflicted: boolean }> {
+  signal?: AbortSignal,
+): Promise<{ remoteHeadSha: string; state: "unchanged" | "merged" | "conflicted" }> {
   const cwd = workspacePath;
   await git(["fetch", "origin", `refs/heads/${branch}`], { cwd });
   const { stdout: remoteHeadSha } = await git(["rev-parse", "FETCH_HEAD"], { cwd });
+  signal?.throwIfAborted();
   try {
     await git(
       [
@@ -58,6 +70,8 @@ export async function mergeRemoteHead(
         "-c",
         `user.email=${author.email}`,
         "merge",
+        "--no-ff",
+        "--no-commit",
         "--no-edit",
         "-m",
         recoveryMergeMessage(remoteHeadSha, commentId),
@@ -67,9 +81,9 @@ export async function mergeRemoteHead(
     );
   } catch (error) {
     if (!(await mergeInProgress(cwd)) || (await unmergedEntries(cwd)).length === 0) throw error;
-    return { remoteHeadSha, conflicted: true };
+    return { remoteHeadSha, state: "conflicted" };
   }
-  return { remoteHeadSha, conflicted: false };
+  return { remoteHeadSha, state: (await mergeInProgress(cwd)) ? "merged" : "unchanged" };
 }
 
 /**
@@ -78,5 +92,15 @@ export async function mergeRemoteHead(
  * GitError and no history is rewritten.
  */
 export async function pushHead(workspacePath: string, branch: string): Promise<void> {
-  await git(["push", "origin", `HEAD:${branch}`], { cwd: workspacePath });
+  await git(["push", "--porcelain", "origin", `HEAD:refs/heads/${branch}`], {
+    cwd: workspacePath,
+    env: { LC_ALL: "C" },
+  });
+}
+
+export function isNonFastForwardPush(error: unknown): boolean {
+  return (
+    error instanceof GitError &&
+    /^!\t[^\t\n]+\t\[rejected\] \((?:non-fast-forward|fetch first)\)$/mu.test(error.stdout)
+  );
 }

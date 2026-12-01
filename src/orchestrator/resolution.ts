@@ -2812,30 +2812,34 @@ export class ResolutionOrchestrator {
       stage = "validating";
       this.jobs.setStatus(jobId, stage, attemptId);
       await this.reactToStatus(repository, commentId, stage);
-      this.options.logger.info("validation started", { jobId, attemptId });
-      const inspection = await inspectWorkspace(workspace.path, context.headBranch);
-      const validation = await runValidationCommands({
-        commands: repository.validationCommands,
-        cwd: workspace.path,
-        dataDir: this.options.dataDir,
-        attemptId,
-        db: this.options.db,
-        redact: this.redact,
-      });
-      this.options.logger.info("validation completed", {
-        jobId,
-        attemptId,
-        succeeded: validation.succeeded,
-      });
+      const validateWorkspace = async (pendingMerge = false) => {
+        this.options.logger.info("validation started", { jobId, attemptId });
+        signal.throwIfAborted();
+        const inspection = await inspectWorkspace(workspace.path, context.headBranch, pendingMerge);
+        signal.throwIfAborted();
+        const validation = await runValidationCommands({
+          commands: repository.validationCommands,
+          cwd: workspace.path,
+          dataDir: this.options.dataDir,
+          attemptId,
+          db: this.options.db,
+          redact: this.redact,
+        });
+        this.options.logger.info("validation completed", {
+          jobId,
+          attemptId,
+          succeeded: validation.succeeded,
+        });
+        return { inspection, validation };
+      };
+      const { inspection, validation } = await validateWorkspace();
 
       stage = "publishing";
       this.jobs.setStatus(jobId, stage, attemptId);
       await this.reactToStatus(repository, commentId, stage);
-      const currentPr = await this.options.github.getPullRequest(
-        repository.owner,
-        repository.name,
-        prNumber,
-      );
+      const readPullRequest = () =>
+        this.options.github.getPullRequest(repository.owner, repository.name, prNumber);
+      const currentPr = await readPullRequest();
       const publication = await publishIfEligible({
         facts: {
           agent: agentResult,
@@ -2852,6 +2856,15 @@ export class ResolutionOrchestrator {
         // Publishing is the one stage whose consequences leave the machine, so
         // the operator's stop has to reach inside it rather than only up to it.
         signal,
+        isPrOpen: async () => {
+          const pr = await readPullRequest();
+          return pr.state === "open" && !pr.merged && pr.headBranch === context.headBranch;
+        },
+        revalidate: async (pendingMerge) => {
+          const { inspection, validation } = await validateWorkspace(pendingMerge);
+          if (!inspection.ok) return inspection.reason;
+          return validation.succeeded ? undefined : "validation-failed";
+        },
         onCommitted: (commitSha) => {
           // Recorded before the push is attempted: `commit_sha` set with
           // `pushed = 0` is a commit still private to the workspace.

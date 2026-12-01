@@ -8,7 +8,7 @@ import { CONTEXT_END, INHERITED_FAILURE_START } from "../src/agent/prompt.js";
 import { FixtureGitHubClient } from "../src/github/fixture.js";
 import { createDefaultCommandRegistry } from "../src/ingest/commands.js";
 import { Logger, type LogFields } from "../src/log/logger.js";
-import { FAILURE_REASONS } from "../src/orchestrator/failures.js";
+import { FAILURE_REASONS, StageFailure } from "../src/orchestrator/failures.js";
 import { ResolutionOrchestrator } from "../src/orchestrator/resolution.js";
 import { resolutionCommitMessage } from "../src/publish/policy.js";
 import { JobStore } from "../src/store/jobs.js";
@@ -889,8 +889,24 @@ test("retry preserves a dirty workspace that moved beyond the prior recorded hea
   data.store.close();
 });
 
+// Seed the fail-fast outcome written before publication could recover a moved head.
+function simulateLegacyHeadChange(data: Fixture) {
+  const readPullRequest = data.github.getPullRequest.bind(data.github);
+  let blocked = false;
+  data.github.getPullRequest = async (...args) => {
+    const pr = await readPullRequest(...args);
+    const hasMoved = pr.headSha !== data.initialSha;
+    if (hasMoved && !blocked) {
+      blocked = true;
+      throw new StageFailure("publishing", "head-changed");
+    }
+    return pr;
+  };
+}
+
 test("retry after head-changed quarantines stranded work and refreshes to the moved head", async () => {
   const data = await setup("files-modified");
+  simulateLegacyHeadChange(data);
   // Race the first attempt: the agent's edits land, then the pull request head
   // moves both on the git remote and in the GitHub view before publication.
   const originalRun = data.executor.run.bind(data.executor);
@@ -947,6 +963,7 @@ test("retry after head-changed quarantines stranded work and refreshes to the mo
 
 test("retry keeps content edits made to an already-dirty file after quarantine validation", async () => {
   const data = await setup("files-modified");
+  simulateLegacyHeadChange(data);
   const originalRun = data.executor.run.bind(data.executor);
   let movedHead = "";
   let moved = false;
@@ -1025,6 +1042,7 @@ test("retry keeps content edits made to an already-dirty file after quarantine v
 
 test("retry after head-changed preserves secret-bearing stranded patches byte-for-byte", async () => {
   const data = await setup("files-modified");
+  simulateLegacyHeadChange(data);
   const originalRun = data.executor.run.bind(data.executor);
   const workspacePath = join(data.gitRepo.workspaceRoot, "pr-27");
   const strandedContent = "stranded fixture-secret bytes\nsecond line\n";
@@ -1104,6 +1122,7 @@ test("retry after head-changed preserves secret-bearing stranded patches byte-fo
 
 test("retry after head-changed refuses to refresh when stranded binary or oversized bytes cannot be captured", async () => {
   const data = await setup("files-modified");
+  simulateLegacyHeadChange(data);
   const originalRun = data.executor.run.bind(data.executor);
   const workspacePath = join(data.gitRepo.workspaceRoot, "pr-27");
   const trackedBinary = Buffer.from([0, 1, 2, 255, 254]);
