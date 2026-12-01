@@ -65,6 +65,7 @@ export async function runValidationCommands(input: {
   db?: Database.Database;
   runner?: ValidationProcessRunner;
   redact?: (value: string) => string;
+  verifyCandidate?: () => Promise<boolean>;
 }): Promise<ValidationOutcome> {
   if (input.commands.length === 0) {
     return { configured: false, succeeded: true, runs: [] };
@@ -74,6 +75,7 @@ export async function runValidationCommands(input: {
   const outputDir = join(input.dataDir, "validation");
   mkdirSync(outputDir, { recursive: true });
   const runs: ValidationRun[] = [];
+  let candidateChanged = false;
   const previous = input.db
     ?.prepare("SELECT MAX(seq) AS seq FROM validation_runs WHERE attempt_id = ?")
     .get(input.attemptId) as { seq: number | null } | undefined;
@@ -84,6 +86,9 @@ export async function runValidationCommands(input: {
     if (!executable) throw new Error(`validation command ${index + 1} has no executable`);
     const started = performance.now();
     const result = await runner(executable, args, { cwd: input.cwd, shell: false });
+    if (input.verifyCandidate !== undefined && !(await input.verifyCandidate())) {
+      candidateChanged = true;
+    }
     const durationMs = Math.max(0, Math.round(performance.now() - started));
     const seq = previousSeq + index + 1;
     const outputRef = join(outputDir, `attempt-${input.attemptId}-${seq}.json`);
@@ -111,12 +116,15 @@ export async function runValidationCommands(input: {
          VALUES (?, ?, ?, ?, ?, ?)`,
       )
       .run(input.attemptId, seq, JSON.stringify(command), result.exitCode, durationMs, outputRef);
-    if (result.exitCode !== 0) break;
+    if (result.exitCode !== 0 || candidateChanged) break;
   }
 
   return {
     configured: true,
-    succeeded: runs.length === input.commands.length && runs.every((run) => run.exitCode === 0),
+    succeeded:
+      !candidateChanged &&
+      runs.length === input.commands.length &&
+      runs.every((run) => run.exitCode === 0),
     runs,
   };
 }

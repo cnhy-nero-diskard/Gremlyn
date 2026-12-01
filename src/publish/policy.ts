@@ -1,11 +1,11 @@
 import {
+  cpSync,
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
   statSync,
-  symlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -36,12 +36,14 @@ async function withCandidateWorktree<T>(input: {
   tree?: string;
   mergeParents?: readonly [string, string];
   seedFiles?: readonly string[];
-  run: (candidatePath: string) => Promise<T>;
-}): Promise<T> {
+  run: (candidatePath: string, verifyCandidate: () => Promise<boolean>) => Promise<T>;
+}): Promise<{ value?: T; unchanged: boolean }> {
   const root = mkdtempSync(join(tmpdir(), "gremlyn-candidate-"));
   const candidatePath = join(root, "checkout");
+  const hooksPath = join(root, "hooks");
   let added = false;
   try {
+    mkdirSync(hooksPath);
     let commitSha = input.commitSha;
     if (input.tree !== undefined) {
       if (input.mergeParents === undefined)
@@ -67,9 +69,18 @@ async function withCandidateWorktree<T>(input: {
       ).stdout.trim();
     }
     if (commitSha === undefined) throw new Error("candidate commit is unavailable");
-    await git(["worktree", "add", "--detach", candidatePath, commitSha], {
-      cwd: input.workspacePath,
-    });
+    await git(
+      [
+        "-c",
+        `core.hooksPath=${hooksPath}`,
+        "worktree",
+        "add",
+        "--detach",
+        candidatePath,
+        commitSha,
+      ],
+      { cwd: input.workspacePath },
+    );
     added = true;
 
     for (const seedFile of input.seedFiles ?? []) {
@@ -91,9 +102,31 @@ async function withCandidateWorktree<T>(input: {
       existsSync(dependencies) &&
       statSync(dependencies).isDirectory()
     ) {
-      symlinkSync(dependencies, candidateDependencies, "dir");
+      cpSync(dependencies, candidateDependencies, { recursive: true, dereference: true });
     }
-    return await input.run(candidatePath);
+    const expectedTree = (
+      await git(["rev-parse", `${commitSha}^{tree}`], {
+        cwd: input.workspacePath,
+      })
+    ).stdout.trim();
+    const verifyCandidate = async () => {
+      const head = await git(["rev-parse", "HEAD"], { cwd: candidatePath });
+      const tree = await git(["rev-parse", "HEAD^{tree}"], { cwd: candidatePath });
+      const status = await git(["status", "--porcelain=v1", "--untracked-files=no"], {
+        cwd: candidatePath,
+      });
+      const indexTree = await git(["write-tree"], { cwd: candidatePath });
+      return (
+        head.stdout.trim() === commitSha &&
+        tree.stdout.trim() === expectedTree &&
+        indexTree.stdout.trim() === expectedTree &&
+        status.stdout.length === 0
+      );
+    };
+    const unchangedBefore = await verifyCandidate();
+    if (!unchangedBefore) return { unchanged: false };
+    const value = await input.run(candidatePath, verifyCandidate);
+    return { value, unchanged: await verifyCandidate() };
   } finally {
     if (added) {
       try {
@@ -123,13 +156,13 @@ export type PublicationBlockReason =
 export interface PublicationFacts {
   agent: Pick<AgentResult, "exitCode" | "timedOut">;
   inspection: WorkspaceInspection;
-  validation: Pick<ValidationOutcome, "succeeded">;
+  validation?: Pick<ValidationOutcome, "succeeded">;
   expectedHeadSha: string;
   currentHeadSha: string;
   prOpen: boolean;
 }
 
-/** Evaluate all six publication preconditions in stable order. */
+/** Evaluate available publication preconditions in stable order. */
 export function publicationBlockReason(
   facts: PublicationFacts,
 ): PublicationBlockReason | undefined {
@@ -137,7 +170,7 @@ export function publicationBlockReason(
   if (facts.agent.exitCode !== 0) return "agent-nonzero-exit";
   if (!facts.inspection.modified) return "no-changes";
   if (!facts.inspection.ok) return facts.inspection.reason;
-  if (!facts.validation.succeeded) return "validation-failed";
+  if (facts.validation !== undefined && !facts.validation.succeeded) return "validation-failed";
   if (facts.expectedHeadSha !== facts.currentHeadSha) return "head-changed";
   if (!facts.prOpen) return "pull-request-closed";
   return undefined;
@@ -177,6 +210,7 @@ export async function publishIfEligible(input: {
   revalidate: (
     pendingMerge: boolean,
     candidatePath?: string,
+    verifyCandidate?: () => Promise<boolean>,
   ) => Promise<PublicationBlockReason | undefined>;
   isPrOpen?: () => Promise<boolean>;
   onCommitted?: (commitSha: string) => void;
@@ -269,9 +303,9 @@ export async function publishIfEligible(input: {
         }
         input.onRecovery?.("revalidating", { round, remoteHeadSha: expectedHead, reason });
         signal.throwIfAborted();
-        const validationBlock =
+        const candidate =
           pendingMerge && candidateTree === undefined
-            ? await input.revalidate(pendingMerge)
+            ? { value: await input.revalidate(pendingMerge), unchanged: true }
             : await withCandidateWorktree({
                 workspacePath,
                 ...(pendingMerge
@@ -281,8 +315,10 @@ export async function publishIfEligible(input: {
                     }
                   : { commitSha: commitSha! }),
                 ...(input.seedFiles === undefined ? {} : { seedFiles: input.seedFiles }),
-                run: (candidatePath) => input.revalidate(pendingMerge, candidatePath),
+                run: (candidatePath, verifyCandidate) =>
+                  input.revalidate(pendingMerge, candidatePath, verifyCandidate),
               });
+        const validationBlock = candidate.unchanged ? candidate.value : "validation-failed";
         signal.throwIfAborted();
         if (
           conflicted &&
@@ -328,10 +364,6 @@ export async function publishIfEligible(input: {
         }
         candidateValidated = true;
         conflicted = false;
-        if (input.isPrOpen !== undefined && !(await input.isPrOpen())) {
-          signal.throwIfAborted();
-          return { kind: "blocked", reason: "pull-request-closed" };
-        }
         reconcile = false;
         observedHead = await remoteHeadSha(workspacePath, headBranch);
         if (observedHead !== expectedHead) continue;
@@ -342,17 +374,24 @@ export async function publishIfEligible(input: {
       }
       signal.throwIfAborted();
       if (!candidateValidated) {
-        const validationBlock = await withCandidateWorktree({
+        const candidate = await withCandidateWorktree({
           workspacePath,
           commitSha,
           ...(input.seedFiles === undefined ? {} : { seedFiles: input.seedFiles }),
-          run: (candidatePath) => input.revalidate(false, candidatePath),
+          run: (candidatePath, verifyCandidate) =>
+            input.revalidate(false, candidatePath, verifyCandidate),
         });
         signal.throwIfAborted();
+        const validationBlock = candidate.unchanged ? candidate.value : "validation-failed";
         if (validationBlock !== undefined) return { kind: "blocked", reason: validationBlock };
         candidateValidated = true;
       }
       signal.throwIfAborted();
+      if (input.isPrOpen !== undefined) {
+        const prOpen = await input.isPrOpen();
+        signal.throwIfAborted();
+        if (!prOpen) return { kind: "blocked", reason: "pull-request-closed" };
+      }
       try {
         const pushed = await pushHead(workspacePath, headBranch, commitSha, expectedHead, signal);
         if (!pushed) return { kind: "blocked", reason: "head-changed" };

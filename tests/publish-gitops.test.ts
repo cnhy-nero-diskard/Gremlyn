@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   commitAll,
@@ -13,6 +13,7 @@ import {
 } from "../src/publish/gitops.js";
 import { publishIfEligible } from "../src/publish/policy.js";
 import { prepareWorkspace } from "../src/workspace/worktree.js";
+import { runValidationCommands } from "../src/validate/runner.js";
 import {
   git,
   headSha,
@@ -284,6 +285,25 @@ test("recovery rechecks fetched history when the head is rewritten after the pro
   await assertRemoteRewriteRejected(repo, 50, expectedHead, probedHead, ancestor, true);
 });
 
+test("a PR closed during normal candidate validation is not pushed", async () => {
+  const { repo, cwd, input } = await preparePublication(63);
+  writeFileSync(join(cwd, "resolution.txt"), "agent fix\n");
+  let prOpen = true;
+
+  const result = await publishIfEligible({
+    ...input,
+    isPrOpen: async () => prOpen,
+    revalidate: async (_pendingMerge, candidatePath) => {
+      assert.ok(candidatePath);
+      prOpen = false;
+      return undefined;
+    },
+  });
+
+  assert.deepEqual(result, { kind: "blocked", reason: "pull-request-closed" });
+  assert.equal(await remoteSha(repo.remotePath, repo.headBranch), input.facts.expectedHeadSha);
+});
+
 test("a non-fast-forward push stays non-force and stops after two retry pushes", async () => {
   const { repo, cwd, input } = await preparePublication(46);
   writeFileSync(join(cwd, "resolution.txt"), "agent fix\n");
@@ -464,6 +484,116 @@ test("a genuine pre-receive hook rejection remains terminal", async () => {
 
   assert.equal(recoveryStarted, false);
   assert.equal(await remoteSha(repo.remotePath, repo.headBranch), input.facts.expectedHeadSha);
+});
+
+test("candidate checkout hooks cannot substitute a different tracked tree", async () => {
+  const { repo, cwd, input } = await preparePublication(59);
+  writeFileSync(join(cwd, "resolution.txt"), "resolution\n");
+  const hook = join(repo.sourcePath, ".git", "hooks", "post-checkout");
+  const hookMarker = join(repo.root, "post-checkout-ran");
+  writeFileSync(
+    hook,
+    `#!/bin/sh\ntouch '${hookMarker}'\nprintf 'generated version\\n' > feature.txt\n`,
+    { mode: 0o755 },
+  );
+
+  const result = await publishIfEligible({
+    ...input,
+    revalidate: async (_pendingMerge, candidatePath) => {
+      assert.ok(candidatePath);
+      const validatorWouldPass =
+        readFileSync(join(candidatePath, "feature.txt"), "utf8") === "generated version\n";
+      return validatorWouldPass ? undefined : "validation-failed";
+    },
+  });
+
+  assert.deepEqual(result, { kind: "blocked", reason: "validation-failed" });
+  assert.equal(existsSync(hookMarker), false);
+  assert.equal(readFileSync(join(cwd, "feature.txt"), "utf8"), "feature work\n");
+  assert.equal(await remoteSha(repo.remotePath, repo.headBranch), input.facts.expectedHeadSha);
+});
+
+test("a successful validator command that edits tracked source cannot publish", async () => {
+  const { repo, cwd, input } = await preparePublication(60);
+  writeFileSync(join(cwd, "resolution.txt"), "resolution\n");
+  const calls: string[] = [];
+
+  const result = await publishIfEligible({
+    ...input,
+    revalidate: async (_pendingMerge, candidatePath, verifyCandidate) => {
+      assert.ok(candidatePath);
+      assert.ok(verifyCandidate);
+      const validation = await runValidationCommands({
+        commands: [["rewrite-source"], ["must-not-run"]],
+        cwd: candidatePath,
+        dataDir: repo.root,
+        attemptId: 60,
+        verifyCandidate,
+        runner: async (executable) => {
+          calls.push(executable);
+          writeFileSync(join(candidatePath, "feature.txt"), "rewritten by validation\n");
+          return { stdout: "", stderr: "", exitCode: 0 };
+        },
+      });
+      return validation.succeeded ? undefined : "validation-failed";
+    },
+  });
+
+  assert.deepEqual(result, { kind: "blocked", reason: "validation-failed" });
+  assert.deepEqual(calls, ["rewrite-source"]);
+  assert.equal(readFileSync(join(cwd, "feature.txt"), "utf8"), "feature work\n");
+  assert.equal(await remoteSha(repo.remotePath, repo.headBranch), input.facts.expectedHeadSha);
+});
+
+test("candidate dependencies are copied, portable, and isolated on success and failure", async () => {
+  for (const exitCode of [0, 1]) {
+    const repo = await createTempRepo();
+    const base = await pushCommit(
+      repo.sourcePath,
+      repo.headBranch,
+      ".gitignore",
+      "node_modules/\n",
+      "ignore dependencies",
+    );
+    const prNumber = exitCode === 0 ? 61 : 62;
+    const { cwd, input } = await preparePublicationAt(repo, prNumber, base);
+    const sourceDependency = join(cwd, "node_modules", "fixture", "index.js");
+    mkdirSync(join(cwd, "node_modules", "fixture"), { recursive: true });
+    writeFileSync(sourceDependency, "original dependency\n");
+    writeFileSync(join(cwd, "resolution.txt"), "resolution\n");
+
+    const result = await publishIfEligible({
+      ...input,
+      revalidate: async (_pendingMerge, candidatePath, verifyCandidate) => {
+        assert.ok(candidatePath);
+        assert.ok(verifyCandidate);
+        const candidateDependencies = join(candidatePath, "node_modules");
+        assert.equal(lstatSync(candidateDependencies).isSymbolicLink(), false);
+        const candidateDependency = join(candidateDependencies, "fixture", "index.js");
+        assert.equal(readFileSync(candidateDependency, "utf8"), "original dependency\n");
+        const validation = await runValidationCommands({
+          commands: [["modify-dependency"]],
+          cwd: candidatePath,
+          dataDir: repo.root,
+          attemptId: prNumber,
+          verifyCandidate,
+          runner: async () => {
+            writeFileSync(candidateDependency, "changed dependency\n");
+            return { stdout: "", stderr: "", exitCode };
+          },
+        });
+        return validation.succeeded ? undefined : "validation-failed";
+      },
+    });
+
+    assert.equal(readFileSync(sourceDependency, "utf8"), "original dependency\n");
+    if (exitCode === 0) {
+      assert.equal(result.kind, "published");
+    } else {
+      assert.deepEqual(result, { kind: "blocked", reason: "validation-failed" });
+      assert.equal(await remoteSha(repo.remotePath, repo.headBranch), base);
+    }
+  }
 });
 
 test("recovery exhaustion keeps the merge and unmerged entries intact", async () => {

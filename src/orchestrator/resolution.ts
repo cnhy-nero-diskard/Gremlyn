@@ -2916,7 +2916,11 @@ export class ResolutionOrchestrator {
       stage = "validating";
       this.jobs.setStatus(jobId, stage, attemptId);
       await this.reactToStatus(repository, commentId, stage);
-      const validateWorkspace = async (cwd = workspace.path) => {
+      let validation: Awaited<ReturnType<typeof runValidationCommands>> | undefined;
+      const validateWorkspace = async (
+        cwd = workspace.path,
+        verifyCandidate?: () => Promise<boolean>,
+      ) => {
         this.options.logger.info("validation started", { jobId, attemptId });
         signal.throwIfAborted();
         const validation = await runValidationCommands({
@@ -2926,6 +2930,7 @@ export class ResolutionOrchestrator {
           attemptId,
           db: this.options.db,
           redact: this.redact,
+          ...(verifyCandidate === undefined ? {} : { verifyCandidate }),
         });
         this.options.logger.info("validation completed", {
           jobId,
@@ -2935,7 +2940,6 @@ export class ResolutionOrchestrator {
         return validation;
       };
       const inspection = await inspectWorkspace(workspace.path, context.headBranch);
-      const validation = await validateWorkspace();
 
       stage = "publishing";
       this.jobs.setStatus(jobId, stage, attemptId);
@@ -2949,7 +2953,6 @@ export class ResolutionOrchestrator {
         facts: {
           agent: agentResult,
           inspection,
-          validation,
           expectedHeadSha: context.headSha,
           currentHeadSha: currentPr.headSha,
           prOpen:
@@ -3016,14 +3019,14 @@ export class ResolutionOrchestrator {
           resolvedMergeConflict ||= resolved;
           return resolved;
         },
-        revalidate: async (pendingMerge, candidatePath) => {
+        revalidate: async (pendingMerge, candidatePath, verifyCandidate) => {
           const inspection = await inspectWorkspace(
             workspace.path,
             context.headBranch,
             pendingMerge,
           );
           if (!inspection.ok) return inspection.reason;
-          const validation = await validateWorkspace(candidatePath ?? workspace.path);
+          validation = await validateWorkspace(candidatePath ?? workspace.path, verifyCandidate);
           return validation.succeeded ? undefined : "validation-failed";
         },
         onRecovery: (event, details) => {
@@ -3049,6 +3052,7 @@ export class ResolutionOrchestrator {
       if (publication.kind === "blocked") {
         throw new StageFailure(stage, publication.reason);
       }
+      if (validation === undefined) throw new Error("publication succeeded without validation");
       this.jobs.recordPush(attemptId);
       this.options.logger.info("push completed", {
         jobId,

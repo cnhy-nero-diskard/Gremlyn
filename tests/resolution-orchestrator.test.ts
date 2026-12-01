@@ -312,7 +312,6 @@ test("a conflicted merge reuses the attempt's executor and publishes the validat
   assert.equal(attempt.pushed, 1);
   assert.deepEqual(data.store.db.prepare("SELECT seq FROM validation_runs ORDER BY seq").all(), [
     { seq: 1 },
-    { seq: 2 },
   ]);
   const events = data.store.db
     .prepare(
@@ -357,9 +356,9 @@ test("failed validation after a clean merge keeps the remote unchanged", async (
     .all() as { exit_code: number; output_ref: string }[];
   assert.deepEqual(
     validations.map((row) => row.exit_code),
-    [0, 1],
+    [1],
   );
-  assert.equal(new Set(validations.map((row) => row.output_ref)).size, 2);
+  assert.equal(new Set(validations.map((row) => row.output_ref)).size, 1);
   assert.match(data.github.replies[0]!.body, /validation-failed.*No changes were pushed/);
   data.store.close();
 });
@@ -553,13 +552,7 @@ type CancelledAttempt = {
   workspace_path: string | null;
 };
 
-/**
- * Job 52 (2026-09-04): the cancel arrived at 18:39 while the attempt sat in
- * publishing and the push went out at 18:42 regardless, because the signal was
- * only ever consulted before validation. The stop now reaches the one stage
- * whose consequences leave the machine.
- */
-test("a cancel during publishing stops before the commit and is not a publication failure", async () => {
+test("a cancel after candidate validation keeps the commit private and is not a publication failure", async () => {
   const data = await setup("files-modified");
   data.logger.cancelAt = "validation completed";
   data.logger.cancel = (jobId) => {
@@ -577,17 +570,19 @@ test("a cancel during publishing stops before the commit and is not a publicatio
     .prepare("SELECT * FROM attempts WHERE id = ?")
     .get(queued.attemptId) as CancelledAttempt;
   assert.equal(attempt.outcome, "cancelled");
-  assert.equal(attempt.commit_sha, null);
+  assert.ok(attempt.commit_sha);
   assert.equal(attempt.pushed, 0);
+  assert.ok(attempt.workspace_path);
+  assert.equal(await headSha(attempt.workspace_path), attempt.commit_sha);
+  assert.deepEqual(await statusEntries(attempt.workspace_path), []);
   // A cancel is not a judgement about the work: no precondition is named and
   // nothing is reported to the pull request.
   assert.equal(attempt.failure_stage, null);
   assert.equal(attempt.failure_reason, null);
   assert.deepEqual(data.github.replies, []);
-  // The agent's edits survive uncommitted, as any cancelled attempt's do.
-  assert.equal(attempt.has_uncommitted_changes, 1);
-  // Taken effect at the boundary, not deferred until publishing finished of
-  // its own accord: the timeline stops inside the stage it was cancelled in.
+  // Candidate validation follows the local commit, so cancellation keeps that
+  // commit private rather than leaving the edits uncommitted.
+  assert.equal(attempt.has_uncommitted_changes, 0);
   const timeline = data.store.db
     .prepare("SELECT status FROM status_events WHERE job_id = ? ORDER BY id")
     .all(queued.jobId) as { status: string }[];
