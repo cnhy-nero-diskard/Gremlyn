@@ -21,6 +21,11 @@ The system SHALL publish results only when all of the following hold. If any fai
 - **WHEN** the pull request head commit differs from workspace preparation but the pull request is still open
 - **THEN** the system enters the resilient-push loop (fetch, merge remote in, re-validate, retry push) instead of recording `head-changed`, and records `head-changed` only if recovery exhausts its retry bound
 
+#### Scenario: Rewritten head is not merged into the resolution
+
+- **WHEN** the fetched pull request head is not a descendant of the last reconciled remote head
+- **THEN** recovery stops with `head-changed`, preserves the local resolution, and does not merge or publish the rewritten history
+
 ### Requirement: Commit and push policy
 
 When publication proceeds, the system SHALL create a commit in the workspace with a deterministic, attributable message that references the originating review comment, and SHALL push it to the existing pull request head branch. The resulting commit identifier SHALL be recorded.
@@ -43,6 +48,11 @@ Commit author name and email SHALL come from explicit configuration independentl
 
 - **WHEN** the push is rejected by the remote as non-fast-forward
 - **THEN** the system enters the resilient-push loop instead of failing immediately, and fails with a reason identifying the rejection only if recovery exhausts its retry bound; no history is rewritten and no force-push is attempted at any point
+
+#### Scenario: Concurrently deleted branch is not recreated
+
+- **WHEN** the pull request head branch is deleted after the final head check but before push negotiation
+- **THEN** the push is rejected using the expected prior head, the branch remains absent, and publication is not recorded as successful
 
 #### Scenario: Pull request is never merged
 
@@ -88,3 +98,12 @@ When the resilient-push merge leaves the workspace conflicted, the system SHALL 
 
 - **WHEN** conflicts remain or validation keeps failing through the final retry
 - **THEN** the attempt fails with `push-rejected` or `head-changed`, the conflicted state is preserved for inspection, and nothing is force-pushed
+
+### Requirement: Recovery validates the exact candidate tree
+
+Before committing a recovery merge, the system SHALL validate the tree represented by the index that will be committed. The validated index tree SHALL remain unchanged through commit, and arbitrary untracked paths SHALL NOT be treated as part of that candidate.
+
+#### Scenario: Recovery introduces a required untracked helper
+
+- **WHEN** local validation succeeds only because a required helper is untracked and absent from the index
+- **THEN** publication is blocked unless the helper is staged and included in the validated candidate tree

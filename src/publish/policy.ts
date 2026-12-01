@@ -1,7 +1,13 @@
 import type { AgentResult } from "../types.js";
 import type { ValidationOutcome } from "../validate/runner.js";
 import type { WorkspaceInspection } from "../validate/inspection.js";
-import { git, GitError, remoteHeadSha, statusEntries } from "../workspace/gitops.js";
+import {
+  git,
+  GitError,
+  remoteHeadSha,
+  statusEntries,
+  unmergedEntries,
+} from "../workspace/gitops.js";
 import {
   commitAll,
   commitIndex,
@@ -64,6 +70,7 @@ type RecoveryEvent =
   | "merge started"
   | "merge completed"
   | "merge conflicted"
+  | "head history changed"
   | "revalidating"
   | "retry push"
   | "exhausted";
@@ -128,10 +135,19 @@ export async function publishIfEligible(input: {
           const merge = await mergeRemoteHead(
             workspacePath,
             headBranch,
+            expectedHead,
             input.commentId,
             input.author,
             signal,
           );
+          if (merge.state === "rewritten") {
+            input.onRecovery?.("head history changed", {
+              round,
+              remoteHeadSha: merge.remoteHeadSha,
+              reason: "head-changed",
+            });
+            return { kind: "blocked", reason: "head-changed" };
+          }
           expectedHead = merge.remoteHeadSha;
           observedHead = expectedHead;
           pendingMerge = merge.state !== "unchanged";
@@ -150,6 +166,13 @@ export async function publishIfEligible(input: {
           if (!resolved) continue;
         }
 
+        let candidateTree: string | undefined;
+        if (pendingMerge && (await unmergedEntries(workspacePath)).length === 0) {
+          candidateTree = await git(["write-tree"], { cwd: workspacePath }).then(
+            ({ stdout }) => stdout.trim(),
+            () => undefined,
+          );
+        }
         input.onRecovery?.("revalidating", { round, remoteHeadSha: expectedHead, reason });
         signal.throwIfAborted();
         const validationBlock = await input.revalidate(pendingMerge);
@@ -166,11 +189,17 @@ export async function publishIfEligible(input: {
             ({ stdout }) => stdout,
             () => undefined,
           );
+          const validatedTree = await git(["write-tree"], { cwd }).then(
+            ({ stdout }) => stdout.trim(),
+            () => undefined,
+          );
           const entries = await statusEntries(cwd);
           signal.throwIfAborted();
           if (
             heads !== `${commitSha}\n${expectedHead}` ||
-            entries.some((entry) => !entry.startsWith("??") && entry[1] !== " ")
+            candidateTree === undefined ||
+            validatedTree !== candidateTree ||
+            entries.some((entry) => entry.startsWith("??") || entry[1] !== " ")
           ) {
             return { kind: "blocked", reason: "workspace-invalid" };
           }
@@ -181,6 +210,14 @@ export async function publishIfEligible(input: {
           );
           input.onCommitted?.(commitSha);
           signal.throwIfAborted();
+          const committedTree = await git(["rev-parse", `${commitSha}^{tree}`], { cwd }).then(
+            ({ stdout }) => stdout.trim(),
+            () => undefined,
+          );
+          signal.throwIfAborted();
+          if (committedTree !== candidateTree) {
+            return { kind: "blocked", reason: "workspace-invalid" };
+          }
         }
         conflicted = false;
         if (input.isPrOpen !== undefined && !(await input.isPrOpen())) {
@@ -197,7 +234,8 @@ export async function publishIfEligible(input: {
       }
       signal.throwIfAborted();
       try {
-        await pushHead(workspacePath, headBranch, commitSha);
+        const pushed = await pushHead(workspacePath, headBranch, commitSha, expectedHead, signal);
+        if (!pushed) return { kind: "blocked", reason: "head-changed" };
       } catch (error) {
         if (!isNonFastForwardPush(error)) throw error;
         reason ??= "push-rejected";

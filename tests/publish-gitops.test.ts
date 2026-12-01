@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   commitAll,
@@ -18,6 +18,7 @@ import {
   headSha,
   isAncestor,
   mergeInProgress,
+  statusEntries,
   unmergedEntries,
 } from "../src/workspace/gitops.js";
 import { createTempRepo, pushCommit, remoteSha } from "./helpers/gitrepo.js";
@@ -92,7 +93,7 @@ test("mergeRemoteHead integrates a moved PR head and preserves both commits", as
     "update feature",
   );
 
-  assert.deepEqual(await mergeRemoteHead(cwd, repo.headBranch, 1001, AUTHOR), {
+  assert.deepEqual(await mergeRemoteHead(cwd, repo.headBranch, baseSha, 1001, AUTHOR), {
     remoteHeadSha: movedSha,
     state: "merged",
   });
@@ -142,6 +143,14 @@ test("a rejected push surfaces as an error and no force-push is attempted", asyn
 async function preparePublication(prNumber: number) {
   const repo = await createTempRepo();
   const base = await remoteSha(repo.remotePath, repo.headBranch);
+  return preparePublicationAt(repo, prNumber, base);
+}
+
+async function preparePublicationAt(
+  repo: Awaited<ReturnType<typeof createTempRepo>>,
+  prNumber: number,
+  base: string,
+) {
   const { path: cwd } = await prepareWorkspace({
     sourcePath: repo.sourcePath,
     workspaceRoot: repo.workspaceRoot,
@@ -169,6 +178,109 @@ async function preparePublication(prNumber: number) {
     },
   };
 }
+
+async function createDivergentHead(repo: Awaited<ReturnType<typeof createTempRepo>>) {
+  const replacement = join(repo.root, "divergent-clone");
+  await git(["clone", "--branch", repo.headBranch, repo.remotePath, replacement]);
+  await git(["checkout", "--orphan", "replacement"], { cwd: replacement });
+  await git(["rm", "-rf", "--", "."], { cwd: replacement });
+  writeFileSync(join(replacement, "replacement.txt"), "unrelated history\n");
+  await git(["add", "-A"], { cwd: replacement });
+  await git(
+    [
+      "-c",
+      `user.name=${AUTHOR.name}`,
+      "-c",
+      `user.email=${AUTHOR.email}`,
+      "commit",
+      "-m",
+      "replacement",
+    ],
+    { cwd: replacement },
+  );
+  await git(["push", "--force", "origin", `HEAD:refs/heads/${repo.headBranch}`], {
+    cwd: replacement,
+  });
+  return headSha(replacement);
+}
+
+async function assertRemoteRewriteRejected(
+  repo: Awaited<ReturnType<typeof createTempRepo>>,
+  prNumber: number,
+  expectedHead: string,
+  probedHead: string,
+  finalHead: string,
+  rewriteAfterProbe = false,
+) {
+  const { cwd, input } = await preparePublicationAt(repo, prNumber, expectedHead);
+  writeFileSync(join(cwd, "resolution.txt"), "agent fix\n");
+  await git(["update-ref", `refs/heads/${repo.headBranch}`, probedHead], {
+    cwd: repo.remotePath,
+  });
+  let historyChangeReported = false;
+  const result = await publishIfEligible({
+    ...input,
+    facts: { ...input.facts, currentHeadSha: probedHead },
+    revalidate: async () => assert.fail("rewritten remote history must not be validated"),
+    onRecovery: (event) => {
+      if (event === "merge started" && rewriteAfterProbe) {
+        execFileSync("git", ["update-ref", `refs/heads/${repo.headBranch}`, finalHead], {
+          cwd: repo.remotePath,
+        });
+      }
+      if (event === "head history changed") historyChangeReported = true;
+    },
+  });
+
+  assert.deepEqual(result, { kind: "blocked", reason: "head-changed" });
+  assert.equal(historyChangeReported, true);
+  assert.equal(await remoteSha(repo.remotePath, repo.headBranch), finalHead);
+  assert.equal((await git(["rev-parse", "HEAD^"], { cwd })).stdout.trim(), expectedHead);
+  assert.equal((await git(["show", "HEAD:resolution.txt"], { cwd })).stdout, "agent fix");
+  assert.equal(await mergeInProgress(cwd), false);
+}
+
+test("recovery refuses a PR head reset to an ancestor", async () => {
+  const repo = await createTempRepo();
+  const ancestor = await remoteSha(repo.remotePath, repo.headBranch);
+  const expectedHead = await pushCommit(
+    repo.sourcePath,
+    repo.headBranch,
+    "later.txt",
+    "later commit\n",
+    "later commit",
+  );
+  await assertRemoteRewriteRejected(repo, 48, expectedHead, ancestor, ancestor);
+});
+
+test("recovery refuses a divergent PR head replacement", async () => {
+  const repo = await createTempRepo();
+  const expectedHead = await remoteSha(repo.remotePath, repo.headBranch);
+  const replacement = await createDivergentHead(repo);
+  await assertRemoteRewriteRejected(repo, 49, expectedHead, replacement, replacement);
+});
+
+test("recovery rechecks fetched history when the head is rewritten after the probe", async () => {
+  const repo = await createTempRepo();
+  const ancestor = await remoteSha(repo.remotePath, repo.headBranch);
+  const expectedHead = await pushCommit(
+    repo.sourcePath,
+    repo.headBranch,
+    "later.txt",
+    "later commit\n",
+    "later commit",
+  );
+  const probeClone = join(repo.root, "probe-clone");
+  await git(["clone", "--branch", repo.headBranch, repo.remotePath, probeClone]);
+  const probedHead = await pushCommit(
+    probeClone,
+    repo.headBranch,
+    "newer.txt",
+    "newer commit\n",
+    "newer commit",
+  );
+  await assertRemoteRewriteRejected(repo, 50, expectedHead, probedHead, ancestor, true);
+});
 
 test("a non-fast-forward push stays non-force and stops after two retry pushes", async () => {
   const { repo, cwd, input } = await preparePublication(46);
@@ -219,6 +331,58 @@ test("a non-fast-forward push stays non-force and stops after two retry pushes",
   await assert.rejects(git(["show", `${remote}:resolution.txt`], { cwd: otherClone }));
 });
 
+test("a deleted branch during the initial push cannot be recreated", async () => {
+  const { repo, cwd, input } = await preparePublication(51);
+  writeFileSync(join(cwd, "resolution.txt"), "agent fix\n");
+  const receivePack = join(repo.root, "delete-on-receive-pack.sh");
+  writeFileSync(
+    receivePack,
+    `#!/bin/sh\ngit --git-dir="$1" update-ref -d refs/heads/${repo.headBranch}\nexec git receive-pack "$@"\n`,
+    { mode: 0o755 },
+  );
+  await git(["config", "remote.origin.receivepack", receivePack], { cwd });
+
+  const result = await publishIfEligible({
+    ...input,
+    revalidate: async () => assert.fail("initial publication must not revalidate"),
+  });
+
+  assert.deepEqual(result, { kind: "blocked", reason: "target-branch-deleted" });
+  await assert.rejects(remoteSha(repo.remotePath, repo.headBranch));
+  assert.equal((await git(["show", "HEAD:resolution.txt"], { cwd })).stdout, "agent fix");
+});
+
+test("a branch deleted between recovery probe and retry push is not recreated", async () => {
+  const { repo, cwd, input } = await preparePublication(52);
+  writeFileSync(join(cwd, "resolution.txt"), "agent fix\n");
+  const movedSha = await pushCommit(
+    repo.sourcePath,
+    repo.headBranch,
+    "concurrent.txt",
+    "remote update\n",
+    "remote update",
+  );
+  let deleted = false;
+  const result = await publishIfEligible({
+    ...input,
+    facts: { ...input.facts, currentHeadSha: movedSha },
+    revalidate: async () => undefined,
+    onRecovery: (event) => {
+      if (event === "retry push") {
+        execFileSync("git", ["update-ref", "-d", `refs/heads/${repo.headBranch}`], {
+          cwd: repo.remotePath,
+        });
+        deleted = true;
+      }
+    },
+  });
+
+  assert.deepEqual(result, { kind: "blocked", reason: "target-branch-deleted" });
+  assert.equal(deleted, true);
+  await assert.rejects(remoteSha(repo.remotePath, repo.headBranch));
+  assert.equal(await isAncestor(cwd, movedSha, await headSha(cwd)), true);
+});
+
 test("recovery exhaustion keeps the merge and unmerged entries intact", async () => {
   const { repo, cwd, input } = await preparePublication(47);
   const movedSha = await pushCommit(
@@ -245,6 +409,81 @@ test("recovery exhaustion keeps the merge and unmerged entries intact", async ()
   assert.match(
     readFileSync(join(cwd, "feature.txt"), "utf8"),
     /<<<<<<< HEAD[\s\S]*review fix[\s\S]*incoming/,
+  );
+  assert.equal(await remoteSha(repo.remotePath, repo.headBranch), movedSha);
+});
+
+test("a commit hook cannot change the tree after recovery validation", async () => {
+  const { repo, cwd, input } = await preparePublication(54);
+  writeFileSync(join(cwd, "resolution.txt"), "agent fix\n");
+  const movedSha = await pushCommit(
+    repo.sourcePath,
+    repo.headBranch,
+    "concurrent.txt",
+    "remote update\n",
+    "remote update",
+  );
+  const hooks = join(repo.root, "hooks");
+  mkdirSync(hooks);
+  writeFileSync(
+    join(hooks, "pre-commit"),
+    "#!/bin/sh\nprintf 'hook changed\\n' > feature.txt\ngit add feature.txt\n",
+    { mode: 0o755 },
+  );
+  let validatedTree: string | undefined;
+  const result = await publishIfEligible({
+    ...input,
+    facts: { ...input.facts, currentHeadSha: movedSha },
+    revalidate: async (pendingMerge) => {
+      assert.equal(pendingMerge, true);
+      validatedTree = (await git(["write-tree"], { cwd })).stdout.trim();
+      return undefined;
+    },
+    onRecovery: (event) => {
+      if (event === "merge completed") {
+        execFileSync("git", ["config", "core.hooksPath", hooks], { cwd });
+      }
+    },
+  });
+
+  assert.deepEqual(result, { kind: "blocked", reason: "workspace-invalid" });
+  assert.ok(validatedTree);
+  assert.notEqual((await git(["rev-parse", "HEAD^{tree}"], { cwd })).stdout.trim(), validatedTree);
+  assert.equal(await remoteSha(repo.remotePath, repo.headBranch), movedSha);
+});
+
+test("untracked helpers used by recovery validation block an incomplete candidate tree", async () => {
+  const { repo, cwd, input } = await preparePublication(53);
+  const movedSha = await pushCommit(
+    repo.sourcePath,
+    repo.headBranch,
+    "feature.txt",
+    "remote version\n",
+    "remote update",
+  );
+  writeFileSync(join(cwd, "feature.txt"), 'import "./helper.js";\n');
+
+  const result = await publishIfEligible({
+    ...input,
+    facts: { ...input.facts, currentHeadSha: movedSha },
+    resolveConflict: async () => {
+      writeFileSync(join(cwd, "feature.txt"), 'import "./helper.js";\n');
+      await git(["add", "feature.txt"], { cwd });
+      writeFileSync(join(cwd, "helper.js"), "export const helper = true;\n");
+      return true;
+    },
+    revalidate: async () => {
+      assert.match(readFileSync(join(cwd, "feature.txt"), "utf8"), /helper\.js/u);
+      assert.equal(readFileSync(join(cwd, "helper.js"), "utf8"), "export const helper = true;\n");
+      return undefined;
+    },
+  });
+
+  assert.deepEqual(result, { kind: "blocked", reason: "workspace-invalid" });
+  assert.equal(await mergeInProgress(cwd), true);
+  assert.equal(
+    (await statusEntries(cwd)).some((entry) => entry.startsWith("?? helper.js")),
+    true,
   );
   assert.equal(await remoteSha(repo.remotePath, repo.headBranch), movedSha);
 });

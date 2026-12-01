@@ -13,3 +13,8 @@ The system SHALL compare the pull request head commit observed during workspace 
 
 - **WHEN** the remote head moved and merges cleanly into the workspace
 - **THEN** the system re-validates and retries the push within the same attempt instead of recording `head-changed`
+
+#### Scenario: Fetched head rewinds after the initial probe
+
+- **WHEN** the branch is rewritten between the remote-head probe and fetch, and the fetched head is not a descendant of the last reconciled head
+- **THEN** recovery stops with `head-changed` and retains the local resolution without merging the rewritten history
