@@ -1,5 +1,13 @@
 import type Database from "better-sqlite3";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { RepoConfig } from "../config/loader.js";
@@ -2897,7 +2905,9 @@ export class ResolutionOrchestrator {
           });
           signal.throwIfAborted();
           if (openCode?.managed !== undefined) {
-            // The previous invocation cleaned its generated files after settling its children.
+            // Preserve the settled invocation's manifest and free the canonical path for recovery.
+            const { manifestPath } = openCode.managed;
+            renameSync(manifestPath, `${manifestPath}.before-recovery-${round}`);
             openCode.launched = false;
             openCode.managedFinalized = false;
             await this.configureOpenCodeAttempt({

@@ -345,6 +345,28 @@ test("unresolved merge conflicts exhaust recovery and are left for inspection", 
   data.store.close();
 });
 
+test("cancellation at the retry push boundary records a local commit and no push", async () => {
+  const data = await setup("files-modified");
+  const movedHead = moveHeadDuringAgentRun(data);
+  data.logger.cancelAt = "publication recovery retry push";
+  data.logger.cancel = (jobId) => assert.equal(data.orchestrator.cancel(jobId), true);
+
+  assert.equal((await resolveEvent(data)).kind, "cancelled");
+  const attempt = data.store.db.prepare("SELECT * FROM attempts").get() as {
+    outcome: string;
+    failure_reason: string | null;
+    commit_sha: string;
+    pushed: number;
+  };
+  assert.equal(attempt.outcome, "cancelled");
+  assert.equal(attempt.failure_reason, null);
+  assert.equal(attempt.pushed, 0);
+  assert.equal(attempt.commit_sha, await headSha(data.executor.runs[0]!.options.cwd));
+  assert.equal(await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch), movedHead());
+  assert.deepEqual(data.github.replies, []);
+  data.store.close();
+});
+
 test("production lifecycle reconstructs context, validates, pushes, replies, and records the timeline", async () => {
   const data = await setup("files-modified");
   const result = await resolveEvent(data);

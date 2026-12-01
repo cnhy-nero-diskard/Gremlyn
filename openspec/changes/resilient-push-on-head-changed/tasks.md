@@ -16,5 +16,5 @@
 
 ## 4. Regression and docs
 
-- [ ] 4.1 Update `tests/publish-gitops.test.ts` (clean-merge recovery, conflict-preserved-on-exhaustion, never force-push) and verify with `npm test` that the new push-resilience cases pass.
+- [x] 4.1 Update `tests/publish-gitops.test.ts` (clean-merge recovery, conflict-preserved-on-exhaustion, never force-push) and verify with `npm test` that the new push-resilience cases pass.
 - [ ] 4.2 Run full verification (`npm run build`, `npm test`, `npm run lint`, `npm run format:check`) and verify everything is green before handing off to apply.

@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -10,8 +11,15 @@ import {
   pushHead,
   recoveryMergeMessage,
 } from "../src/publish/gitops.js";
+import { publishIfEligible } from "../src/publish/policy.js";
 import { prepareWorkspace } from "../src/workspace/worktree.js";
-import { git, headSha, isAncestor } from "../src/workspace/gitops.js";
+import {
+  git,
+  headSha,
+  isAncestor,
+  mergeInProgress,
+  unmergedEntries,
+} from "../src/workspace/gitops.js";
 import { createTempRepo, pushCommit, remoteSha } from "./helpers/gitrepo.js";
 
 const AUTHOR = { name: "Human Developer", email: "developer@example.com" };
@@ -96,6 +104,8 @@ test("mergeRemoteHead integrates a moved PR head and preserves both commits", as
   );
   assert.equal(readFileSync(join(cwd, "feature.txt"), "utf8"), "updated feature\n");
   assert.equal(readFileSync(join(cwd, "resolution.txt"), "utf8"), "agent fix\n");
+  await pushHead(cwd, repo.headBranch);
+  assert.equal(await remoteSha(repo.remotePath, repo.headBranch), await headSha(cwd));
 });
 
 test("a rejected push surfaces as an error and no force-push is attempted", async () => {
@@ -112,8 +122,10 @@ test("a rejected push surfaces as an error and no force-push is attempted", asyn
   await commitAll(prepared.path, "agent work", AUTHOR);
 
   // Move the remote head forward so the push is rejected as non-fast-forward.
+  const otherClone = join(repo.root, "other-clone");
+  await git(["clone", "--branch", repo.headBranch, repo.remotePath, otherClone]);
   const newerSha = await pushCommit(
-    repo.sourcePath,
+    otherClone,
     repo.headBranch,
     "racing.txt",
     "racing commit\n",
@@ -125,4 +137,114 @@ test("a rejected push surfaces as an error and no force-push is attempted", asyn
   // The remote head is the racing commit, unchanged — no rewrite happened.
   assert.equal(await remoteSha(repo.remotePath, repo.headBranch), newerSha);
   assert.equal((await headSha(prepared.path)) !== newerSha, true);
+});
+
+async function preparePublication(prNumber: number) {
+  const repo = await createTempRepo();
+  const base = await remoteSha(repo.remotePath, repo.headBranch);
+  const { path: cwd } = await prepareWorkspace({
+    sourcePath: repo.sourcePath,
+    workspaceRoot: repo.workspaceRoot,
+    prNumber,
+    headBranch: repo.headBranch,
+    headSha: base,
+  });
+  return {
+    repo,
+    cwd,
+    input: {
+      workspacePath: cwd,
+      headBranch: repo.headBranch,
+      commentId: 1001,
+      author: AUTHOR,
+      signal: new AbortController().signal,
+      facts: {
+        agent: { exitCode: 0, timedOut: false },
+        inspection: { ok: true as const, modified: true, branch: repo.headBranch },
+        validation: { succeeded: true },
+        expectedHeadSha: base,
+        currentHeadSha: base,
+        prOpen: true,
+      },
+    },
+  };
+}
+
+test("a non-fast-forward push stays non-force and stops after two retry pushes", async () => {
+  const { repo, cwd, input } = await preparePublication(46);
+  writeFileSync(join(cwd, "resolution.txt"), "agent fix\n");
+  const otherClone = join(repo.root, "other-clone");
+  const staleRead = join(repo.root, "stale-read.git");
+  await git(["clone", "--branch", repo.headBranch, repo.remotePath, otherClone]);
+  await git(["clone", "--bare", repo.remotePath, staleRead]);
+  // The first live check sees the old head; the push endpoint already sees the race.
+  await git(["config", "remote.origin.url", staleRead], { cwd });
+  await git(["config", "remote.origin.pushurl", repo.remotePath], { cwd });
+  const advance = (round: number) => {
+    const command = (...args: string[]) =>
+      execFileSync("git", args, { cwd: otherClone, stdio: "ignore" });
+    writeFileSync(join(otherClone, "race.txt"), `move ${round}\n`);
+    command("add", "--", "race.txt");
+    command(
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "-m",
+      `move ${round}`,
+    );
+    command("push", "origin", repo.headBranch);
+  };
+  advance(1);
+  const retries: number[] = [];
+  const result = await publishIfEligible({
+    ...input,
+    revalidate: async () => undefined,
+    onRecovery: (event, { round, reason }) => {
+      assert.equal(reason, "push-rejected");
+      if (event === "merge started" && round === 2) {
+        execFileSync("git", ["config", "remote.origin.url", repo.remotePath], { cwd });
+      }
+      if (event === "retry push") {
+        retries.push(round);
+        advance(round);
+      }
+    },
+  });
+  assert.deepEqual(result, { kind: "blocked", reason: "push-rejected" });
+  assert.deepEqual(retries, [2, 3]);
+  const remote = await remoteSha(repo.remotePath, repo.headBranch);
+  assert.equal(remote, await headSha(otherClone));
+  await assert.rejects(git(["show", `${remote}:resolution.txt`], { cwd: otherClone }));
+});
+
+test("recovery exhaustion keeps the merge and unmerged entries intact", async () => {
+  const { repo, cwd, input } = await preparePublication(47);
+  const movedSha = await pushCommit(
+    repo.sourcePath,
+    repo.headBranch,
+    "feature.txt",
+    "incoming\n",
+    "race",
+  );
+  writeFileSync(join(cwd, "feature.txt"), "review fix\n");
+  const rounds: number[] = [];
+  const result = await publishIfEligible({
+    ...input,
+    revalidate: async () => assert.fail("unresolved conflicts must not be validated"),
+    resolveConflict: async ({ round }) => {
+      rounds.push(round);
+      return false;
+    },
+  });
+  assert.deepEqual(result, { kind: "blocked", reason: "head-changed" });
+  assert.deepEqual(rounds, [1, 2, 3]);
+  assert.equal(await mergeInProgress(cwd), true);
+  assert.deepEqual(await unmergedEntries(cwd), ["UU feature.txt"]);
+  assert.match(
+    readFileSync(join(cwd, "feature.txt"), "utf8"),
+    /<<<<<<< HEAD[\s\S]*review fix[\s\S]*incoming/,
+  );
+  assert.equal(await remoteSha(repo.remotePath, repo.headBranch), movedSha);
 });
