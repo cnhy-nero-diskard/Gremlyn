@@ -118,7 +118,8 @@ export function readTerminalChildLifecycle(
   session: TerminalSession,
 ): PreviewRead {
   const { attemptId, invocationOrdinal, sessionId } = session;
-  if (session.role !== "child" || sessionId === null || invocationOrdinal === null) return "unavailable";
+  if (session.role !== "child" || sessionId === null || invocationOrdinal === null)
+    return "unavailable";
   const { node, coverage } = readDelegationSession(db, attemptId, invocationOrdinal, sessionId);
   const historyPartial = node?.historyPartial === true || coverage?.historyPartial === true;
   const transitions = readDelegationTransitions(db, {
@@ -186,7 +187,8 @@ export class TerminalPeek {
   toggleFollow(): void {
     if (!this.open) return;
     const events = this.snapshot?.events ?? [];
-    this.paused = this.paused === undefined ? { cursor: events.at(-1)?.seq ?? 0, events } : undefined;
+    this.paused =
+      this.paused === undefined ? { cursor: events.at(-1)?.seq ?? 0, events } : undefined;
     this.pauseGap = false;
   }
 

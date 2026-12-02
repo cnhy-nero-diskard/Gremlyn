@@ -193,10 +193,17 @@ test("ambiguous dropped stream events leave a coverage gap for their invocation"
   assert.deepEqual(peek.lines(parent, 6), ["Following #1 | Coverage gap", "Agent update"]);
   push("Malformed payload", 42);
   push("Verified second output", parent.sessionId);
-  const next = { ...parent, sessionId: "ses_retry", invocationOrdinal: parent.invocationOrdinal! + 1 };
+  const next = {
+    ...parent,
+    sessionId: "ses_retry",
+    invocationOrdinal: parent.invocationOrdinal! + 1,
+  };
   push("Output from retry", next.sessionId, next);
   const resumed = recorder.snapshot();
-  assert.deepEqual(resumed.blocks.map((block) => block.seq), [1, 2, 3]);
+  assert.deepEqual(
+    resumed.blocks.map((block) => block.seq),
+    [1, 2, 3],
+  );
   assert.doesNotMatch(JSON.stringify(resumed), /payload/i);
   writeActivity(dataDir, parent.attemptId, resumed);
 

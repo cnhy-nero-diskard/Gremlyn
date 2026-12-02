@@ -21,6 +21,9 @@ own report. A successful agent exit SHALL NOT by itself authorize publication.
 
 - **WHEN** the agent exits successfully and configured validation fails
 - **THEN** nothing is pushed and the attempt is recorded as failed at validation
+- **AND** when the PR head is still the prepared head, the workspace branch is reset
+  to that head with the exact candidate edits uncommitted, and the candidate commit is
+  retained only under the attempt's private evidence ref
 
 ### Requirement: Independent workspace inspection
 
@@ -45,6 +48,8 @@ merge state are present.
 The system SHALL run the validation commands configured for the repository in the
 prepared workspace, recording each command's exit status, output, and duration. It
 SHALL NOT substitute built-in or inferred commands when none are configured.
+Candidate-integrity verification failures SHALL also be recorded distinctly from the
+command's exit status, with an actionable diagnostic in the validation output.
 
 #### Scenario: Validation results recorded per command
 
@@ -52,10 +57,19 @@ SHALL NOT substitute built-in or inferred commands when none are configured.
 - **THEN** each command's individual outcome is recorded, and the failing command
   is identifiable
 
+#### Scenario: Validation changes the isolated candidate
+
+- **WHEN** a validation command exits successfully but changes tracked candidate files,
+  or candidate integrity cannot be verified
+- **THEN** the validation run records a labelled synthetic failure, preserves the
+  command's actual exit code and output, names the affected command, and blocks
+  publication
+
 ### Requirement: Publication preconditions
 
 The system SHALL publish results only when all of the following hold. If any fails,
-nothing SHALL be committed or pushed.
+nothing SHALL be pushed. A local candidate commit may exist when a later precondition
+fails, but it SHALL remain private and SHALL NOT be published automatically by a retry.
 
 - The agent exited successfully.
 - The workspace contains modifications.

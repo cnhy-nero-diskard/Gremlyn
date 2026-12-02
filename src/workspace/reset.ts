@@ -97,7 +97,8 @@ export async function refreshWorkspaceTree(options: {
     priorHead: string;
     expectedHead: string;
     priorFailureReason: string | null;
-    patchRef: string;
+    patchRef?: string;
+    preservedCommitRef?: string;
   };
   refreshContext?: {
     workspaceHead: string;

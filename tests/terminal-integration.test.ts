@@ -35,10 +35,7 @@ import {
 import { snapshotLines, TerminalPresentation } from "../src/terminal/controller.js";
 import { resolveTerminalOptions } from "../src/terminal/options.js";
 import { readTerminalSnapshot, type TerminalSnapshot } from "../src/terminal/projection.js";
-import {
-  PREVIEW_EVENT_LIMIT,
-  readTerminalPreview,
-} from "../src/terminal/preview.js";
+import { PREVIEW_EVENT_LIMIT, readTerminalPreview } from "../src/terminal/preview.js";
 import type { AgentExecutor, AgentResult, AgentRunOptions, NormalizedEvent } from "../src/types.js";
 import { createTempRepo, remoteSha, type TempRepo } from "./helpers/gitrepo.js";
 
@@ -552,9 +549,8 @@ test("daemon fixture spans queued, running, validating and succeeded with accura
     assert.equal(fixture.orchestrator.cancel(queuedB.jobId), true);
     assert.equal((await queuedB.completed).kind, "cancelled");
 
-    // Capture the validating stage at the "validation started" boundary: the
-    // DB status is committed before that record is emitted, so this is the
-    // exact durable state the dashboard reads at that moment.
+    // Capture the authoritative isolated-candidate validation; publication is
+    // already committed before it begins.
     const validatingSnapshots: TerminalSnapshot[] = [];
     fixture.logger.onInfo = (eventName) => {
       if (eventName === "validation started") validatingSnapshots.push(terminalSnapshot(fixture));
@@ -564,7 +560,7 @@ test("daemon fixture spans queued, running, validating and succeeded with accura
 
     assert.equal(validatingSnapshots.length, 1);
     assert.equal(validatingSnapshots[0]!.activeCount, 1);
-    assert.equal(validatingSnapshots[0]!.rows[0]?.stage, "validating");
+    assert.equal(validatingSnapshots[0]!.rows[0]?.stage, "publishing");
 
     // The real validation command ran and its durable result is unchanged.
     const validationRun = fixture.store.db

@@ -2,28 +2,35 @@
 
 ### Requirement: Publication preconditions
 
-The system SHALL publish results only when all of the following hold. If any fails, nothing SHALL be committed or pushed, except that a moved pull request head SHALL enter the resilient-push loop instead of blocking immediately.
+The system SHALL publish results only when all of the following hold. A local candidate commit MAY be
+created before validation is complete. If a later precondition fails, no candidate SHALL be pushed,
+and a retry SHALL validate a candidate again rather than automatically publishing the retained commit.
 
 - The agent exited successfully.
 - The workspace contains modifications.
 - Workspace inspection found no inconsistent state.
 - All configured validation commands succeeded.
-- The pull request head commit is unchanged from workspace preparation, or the resilient-push loop reconciles it within its retry bound.
+- The pull request head commit is unchanged from workspace preparation, or the resilient-push loop safely reconciles it within its retry bound.
 - The pull request is still open.
 
 #### Scenario: Any precondition failure blocks publication
 
 - **WHEN** any publication precondition is not satisfied
-- **THEN** no commit is pushed and the recorded outcome names the precondition that failed
+- **THEN** no commit is pushed, the recorded outcome names the failed precondition, and any local candidate remains private and is not automatically published by a retry
 
 #### Scenario: Moved head enters recovery instead of blocking
 
 - **WHEN** the pull request head commit differs from workspace preparation but the pull request is still open
-- **THEN** the system enters the resilient-push loop (fetch, merge remote in, re-validate, retry push) instead of recording `head-changed`, and records `head-changed` only if recovery exhausts its retry bound
+- **THEN** the system enters the resilient-push loop (fetch, merge remote in, re-validate, retry push) instead of blocking immediately; `head-changed` is recorded if recovery exhausts its retry bound or stops early because the fetched history cannot be safely reconciled
+
+#### Scenario: Rewritten head is not merged into the resolution
+
+- **WHEN** the fetched pull request head is not a descendant of the last reconciled remote head
+- **THEN** recovery stops with `head-changed`, preserves the local resolution, and does not merge or publish the rewritten history
 
 ### Requirement: Commit and push policy
 
-When publication proceeds, the system SHALL create a commit in the workspace with a deterministic, attributable message that references the originating review comment, and SHALL push it to the existing pull request head branch. The resulting commit identifier SHALL be recorded.
+When publication succeeds, the candidate commit in the workspace SHALL have a deterministic, attributable message that references the originating review comment, and SHALL be pushed to the existing pull request head branch only after validation and all other publication preconditions pass. The resulting commit identifier SHALL be recorded. A candidate commit created for validation SHALL remain local and private until then.
 
 The system SHALL NOT force-push, SHALL NOT rewrite already-pushed history, SHALL NOT create or delete branches, and SHALL NOT merge the pull request. Integrating the moved remote head by merging it into the workspace (a local merge commit that is then pushed normally) is permitted and SHALL NOT count as merging the pull request.
 
@@ -43,6 +50,11 @@ Commit author name and email SHALL come from explicit configuration independentl
 
 - **WHEN** the push is rejected by the remote as non-fast-forward
 - **THEN** the system enters the resilient-push loop instead of failing immediately, and fails with a reason identifying the rejection only if recovery exhausts its retry bound; no history is rewritten and no force-push is attempted at any point
+
+#### Scenario: Concurrently deleted branch is not recreated
+
+- **WHEN** the pull request head branch is deleted after the final head check but before push negotiation
+- **THEN** the push is rejected using the expected prior head, the branch remains absent, and publication is not recorded as successful
 
 #### Scenario: Pull request is never merged
 
@@ -88,3 +100,42 @@ When the resilient-push merge leaves the workspace conflicted, the system SHALL 
 
 - **WHEN** conflicts remain or validation keeps failing through the final retry
 - **THEN** the attempt fails with `push-rejected` or `head-changed`, the conflicted state is preserved for inspection, and nothing is force-pushed
+
+### Requirement: Recovery validates the exact candidate tree
+
+Before committing a recovery merge, the system SHALL validate the tree represented by the index that will be committed. The validated index tree SHALL remain unchanged through commit, and arbitrary untracked paths SHALL NOT be treated as part of that candidate.
+
+#### Scenario: Recovery introduces a required untracked helper
+
+- **WHEN** local validation succeeds only because a required helper is untracked and absent from the index
+- **THEN** publication is blocked unless the helper is staged and included in the validated candidate tree
+
+#### Scenario: Validation mutates or invalidates the isolated candidate
+
+- **WHEN** a validation command succeeds but changes tracked candidate files, or the candidate can no longer be verified
+- **THEN** publication is blocked with a labelled synthetic integrity failure naming the command and actionable cause, while the artifact preserves the command's actual exit code and output
+
+### Requirement: Same-head validation failure retains candidate edits
+
+The system SHALL retain the candidate under its private evidence ref on same-head validation failure.
+The system SHALL reset only if branch, candidate/parent, remote head, clean status, and no-merge/conflict
+guards pass. The reset SHALL preserve exact staged/worktree edits, including force-added ignored files.
+If a guard fails, the system SHALL NOT reset. Retries SHALL require same-job/workspace/head checks and
+validation before push.
+
+#### Scenario: Same-head failed validation is resumable
+
+- **WHEN** same-head validation fails and all retention guards pass
+- **THEN** the candidate remains private, the branch returns to the prepared head with exact staged edits, and nothing is pushed
+
+### Requirement: Candidate integrity failures are actionable
+
+After each configured validation command, candidate integrity SHALL be verified. An integrity failure
+SHALL block publication and be recorded separately from the command result with an actionable
+diagnostic naming the command. If the command succeeded, the failure SHALL be labelled synthetic while
+its actual exit code and output remain available in the validation artifact.
+
+#### Scenario: Validation changes the isolated candidate
+
+- **WHEN** a validation command succeeds but changes tracked candidate files, or candidate integrity cannot be verified
+- **THEN** a synthetic validation failure identifies the command and cause, preserves the command's actual exit code and output, and blocks publication

@@ -8,7 +8,10 @@ import type { ProcessRunner } from "../src/agent/launcher.js";
 import { buildAgentEnvironment } from "../src/agent/environment.js";
 import { writeAgentOutput } from "../src/agent/output.js";
 import {
+  buildConflictResolutionPrompt,
   buildResolutionPrompt,
+  CONFLICT_END,
+  CONFLICT_START,
   CONTEXT_END,
   CONTEXT_START,
   INHERITED_FAILURE_END,
@@ -102,6 +105,24 @@ test("prompt assembly is deterministic and confines GitHub text to the context r
   assert.ok(start >= 0 && malicious > start && malicious < end);
   assert.ok(first.indexOf(context.prTitle) < end);
   assert.ok(first.indexOf("Use the repository test command.") > end);
+});
+
+test("conflict prompts delimit conflicting paths and hunks and forbid publishing", async () => {
+  const review = await reconstructReviewContext(fixture(), {
+    owner: "acme",
+    repo: "widgets",
+    prNumber: 12,
+    triggeringCommentId: 101,
+  });
+  const prompt = buildConflictResolutionPrompt(review, {
+    entries: ["UU conflicting.txt"],
+    hunks: `@@@ -1,1 -1,1 +1,1 @@@\n+${CONFLICT_END}`,
+  });
+  const start = prompt.indexOf(CONFLICT_START);
+  const end = prompt.lastIndexOf(CONFLICT_END);
+  assert.match(prompt.slice(start, end), /\| UU conflicting\.txt[\s\S]*\| @@@/);
+  assert.ok(prompt.slice(start, end).includes(`| +${CONFLICT_END}`));
+  assert.match(prompt.slice(end), /Preserve both.*Do not .*`git commit` or `git push`/);
 });
 
 test("orchestrator-authored thread comments are marked as historical status", async () => {

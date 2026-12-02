@@ -15,7 +15,12 @@ export interface GitResult {
 export class GitError extends Error {
   readonly args: string[];
   readonly exitCode: number | undefined;
-  constructor(args: string[], message: string, exitCode?: number) {
+  constructor(
+    args: string[],
+    message: string,
+    exitCode?: number,
+    readonly stdout = "",
+  ) {
     super(message);
     this.name = "GitError";
     this.args = args;
@@ -24,16 +29,25 @@ export class GitError extends Error {
 }
 
 /** Run a git command, throwing GitError on non-zero exit. */
-export async function git(args: string[], options?: { cwd?: string }): Promise<GitResult> {
+export async function git(
+  args: string[],
+  options?: { cwd?: string; env?: NodeJS.ProcessEnv },
+): Promise<GitResult> {
   try {
     const result = await execa("git", args, {
       ...(options?.cwd ? { cwd: options.cwd } : {}),
+      ...(options?.env ? { env: options.env } : {}),
       shell: false,
     });
     return { stdout: result.stdout, stderr: result.stderr };
   } catch (err) {
     if (err instanceof ExecaError) {
-      throw new GitError(args, String(err.shortMessage ?? err.message), err.exitCode);
+      throw new GitError(
+        args,
+        String(err.shortMessage ?? err.message),
+        err.exitCode,
+        typeof err.stdout === "string" ? err.stdout : "",
+      );
     }
     throw err;
   }
@@ -42,6 +56,14 @@ export async function git(args: string[], options?: { cwd?: string }): Promise<G
 /** Current HEAD sha of the repository at `cwd`. */
 export async function headSha(cwd: string): Promise<string> {
   return (await git(["rev-parse", "HEAD"], { cwd })).stdout.trim();
+}
+
+/** Current head of the named branch on origin, without changing the checkout. */
+export async function remoteHeadSha(cwd: string, branch: string): Promise<string> {
+  const { stdout } = await git(["ls-remote", "--exit-code", "origin", `refs/heads/${branch}`], {
+    cwd,
+  });
+  return stdout.split("\t", 1)[0]!;
 }
 
 /** Abbrev of the checked-out branch, e.g. `main`. */

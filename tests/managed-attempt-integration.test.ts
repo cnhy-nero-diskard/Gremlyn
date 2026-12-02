@@ -21,7 +21,7 @@
  *   quiescence is proven; never validate/publish on unknown;
  * - timeout/cancel/nonzero/throw settle first, then fail with a distinct
  *   reason; the manifest and data dir survive on uncertainty;
- * - managed attempts never relaunch the parent (invocation retries disabled).
+ * - managed agent failures do not retry the parent invocation.
  */
 
 import { test } from "node:test";
@@ -62,7 +62,8 @@ import { saveOpenCodeSelection } from "../src/store/opencode-selections.js";
 import { syncRepositories } from "../src/runtime/repositories.js";
 import type { AgentExecutor, AgentResult, AgentRunOptions, NormalizedEvent } from "../src/types.js";
 import { workspacePathFor } from "../src/workspace/worktree.js";
-import { createTempRepo, remoteSha } from "./helpers/gitrepo.js";
+import { git } from "../src/workspace/gitops.js";
+import { createTempRepo, pushCommit, remoteSha } from "./helpers/gitrepo.js";
 
 /** The merged base header the pinned CLI reports before generated rules. */
 const HEADER: readonly AgentInventoryRule[] = [
@@ -806,6 +807,73 @@ test("a managed attempt is never relaunched: invocation retries are disabled", a
     .prepare("SELECT failure_reason FROM attempts WHERE id = ?")
     .get(queued.attemptId) as { failure_reason: string };
   assert.equal(attempt.failure_reason, "agent-nonzero-exit");
+  data.store.close();
+});
+
+test("managed OpenCode rematerializes and settles the conflict-resolution invocation", async () => {
+  const data = await setupManaged({
+    executor: { sessionId: "ses_parent", edits: { "feature.txt": "review fix\n" } },
+  });
+  const recoveryServer = new FakeSessionServer({
+    parentId: "ses_recovery",
+    directory: data.workspace,
+    childIds: [],
+    events: data.events,
+  });
+  const readInitial = data.server.get.bind(data.server);
+  data.server.get = (path, query) =>
+    path.endsWith("/ses_recovery") || query?.parentID === "ses_recovery"
+      ? recoveryServer.get(path, query)
+      : readInitial(path, query);
+  const run = data.executor.run.bind(data.executor);
+  data.executor.run = async (options) => {
+    const selection = options.openCodeSelection;
+    assert.equal(selection?.source, "managed");
+    if (selection?.source !== "managed") throw new Error("missing managed agent");
+    assert.equal(
+      existsSync(join(options.cwd, ".opencode", "agents", `${selection.agentId}.md`)),
+      true,
+    );
+    const result = await run(options);
+    if (data.executor.runs.length === 1) {
+      await pushCommit(
+        data.gitRepo.sourcePath,
+        data.gitRepo.headBranch,
+        "feature.txt",
+        "incoming\n",
+        "move head",
+      );
+      return result;
+    }
+    writeFileSync(join(options.cwd, "feature.txt"), "review fix\nincoming\n");
+    await git(["add", "--", "feature.txt"], { cwd: options.cwd });
+    return {
+      ...result,
+      sessionId: "ses_recovery",
+      stdout: result.stdout.replace("ses_parent", "ses_recovery"),
+    };
+  };
+
+  const queued = await resolveEvent(data);
+  assert.equal((await queued.completed).kind, "completed");
+  assert.equal(data.executor.runs.length, 2);
+  assert.deepEqual(
+    data.executor.runs[0]?.openCodeSelection,
+    data.executor.runs[1]?.openCodeSelection,
+  );
+  const invocations = data.store.db
+    .prepare(
+      `
+    SELECT invocation_ordinal, parent_session_id, ownership_state
+    FROM opencode_invocations WHERE attempt_id = ? ORDER BY invocation_ordinal
+  `,
+    )
+    .all(queued.attemptId);
+  assert.deepEqual(invocations, [
+    { invocation_ordinal: 1, parent_session_id: "ses_parent", ownership_state: "proven" },
+    { invocation_ordinal: 2, parent_session_id: "ses_recovery", ownership_state: "proven" },
+  ]);
+  assert.equal(existsSync(workspaceAttemptDir(data.workspace, queued.attemptId)), false);
   data.store.close();
 });
 

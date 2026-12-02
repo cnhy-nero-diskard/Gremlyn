@@ -420,7 +420,8 @@ async function setup(options: {
     commitAuthor: { name: "Gremlyn", email: "gremlyn@localhost" },
     managedOpenCode: { sessionHttp: () => server },
     delegationObservation: observation,
-    observeActivity: (_attemptId, block) => options.observeActivity?.(activityToolLabel(block.text)),
+    observeActivity: (_attemptId, block) =>
+      options.observeActivity?.(activityToolLabel(block.text)),
   });
   orchestrator.registerRepository(repository);
 
@@ -646,7 +647,10 @@ test("a quiet agent's last event reaches the terminal before the executor exits"
     assert.deepEqual(observed, ["Tool bash", "Tool read"]);
     const preview = await readTerminalPreview(data.dataDir, session);
     if (typeof preview === "string") assert.fail(preview);
-    assert.deepEqual(preview.events.map(({ line }) => line), observed);
+    assert.deepEqual(
+      preview.events.map(({ line }) => line),
+      observed,
+    );
     assert.ok(!data.events.includes("run:end:1"), "the executor is still quiet and running");
   } finally {
     data.releaseRun();

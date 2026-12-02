@@ -545,7 +545,9 @@ function projectSession(
       ? (primary?.parent_session_id ?? null)
       : null);
   const sessionHash = (id: string | null): string =>
-    createHash("sha256").update(JSON.stringify([job.id, attemptId, ordinal, id])).digest("hex");
+    createHash("sha256")
+      .update(JSON.stringify([job.id, attemptId, ordinal, id]))
+      .digest("hex");
   const reference = sessionHash(sessionId);
   const key = role === "parent" && sessionId !== null ? sessionHash(null) : reference;
   const observationAgeSec = ageSeconds(node?.lastObservedAt, now);
@@ -744,8 +746,7 @@ export function readTerminalSnapshot(
   const labels = repositoryLabels(redact, displayed);
   const rows = tagged.map((entry, index) => {
     const job = toTerminalRow(redact, entry.row, labels[index] ?? "", entry.lane, nowMs);
-    if (entry.lane === "active")
-      projectPrimarySession(db, job, entry.row, redact, nowMs, options);
+    if (entry.lane === "active") projectPrimarySession(db, job, entry.row, redact, nowMs, options);
     return job;
   });
   const references = new Map<string, TerminalSession[]>();

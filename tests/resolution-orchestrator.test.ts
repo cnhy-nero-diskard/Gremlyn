@@ -1,14 +1,23 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { FakeExecutor, type FakeOutcome } from "../src/agent/fake.js";
-import { CONTEXT_END, INHERITED_FAILURE_START } from "../src/agent/prompt.js";
+import { CONFLICT_START, CONTEXT_END, INHERITED_FAILURE_START } from "../src/agent/prompt.js";
 import { FixtureGitHubClient } from "../src/github/fixture.js";
 import { createDefaultCommandRegistry } from "../src/ingest/commands.js";
 import { Logger, type LogFields } from "../src/log/logger.js";
-import { FAILURE_REASONS } from "../src/orchestrator/failures.js";
+import { FAILURE_REASONS, StageFailure } from "../src/orchestrator/failures.js";
 import { ResolutionOrchestrator } from "../src/orchestrator/resolution.js";
 import { resolutionCommitMessage } from "../src/publish/policy.js";
 import { JobStore } from "../src/store/jobs.js";
@@ -17,7 +26,14 @@ import { OperatorActionStore } from "../src/store/actions.js";
 import { syncRepositories } from "../src/runtime/repositories.js";
 import type { NormalizedEvent } from "../src/types.js";
 import { adoptionClaimPath, readAdoptionClaim } from "../src/workspace/worktree.js";
-import { currentBranch, git, headSha, statusEntries } from "../src/workspace/gitops.js";
+import {
+  currentBranch,
+  git,
+  headSha,
+  mergeInProgress,
+  statusEntries,
+  unmergedEntries,
+} from "../src/workspace/gitops.js";
 import { createTempRepo, pushCommit, remoteSha } from "./helpers/gitrepo.js";
 
 /**
@@ -53,6 +69,8 @@ async function setup(
     honorsRetries?: boolean;
     delayMs?: number;
     adoptWorktree?: boolean;
+    validationCommands?: string[][];
+    recordLogs?: boolean;
   } = {},
 ) {
   const gitRepo = await createTempRepo();
@@ -76,7 +94,7 @@ async function setup(
       effort: "xhigh",
       enabled: true,
       adoptWorktree: opts.adoptWorktree ?? false,
-      validationCommands: [],
+      validationCommands: opts.validationCommands ?? [],
       allowedModels: ["fixture/model"],
     },
   ]);
@@ -129,7 +147,8 @@ async function setup(
   });
   const operatorActions = new OperatorActionStore(store.db);
   const logger = new CancellingLogger({
-    level: "error",
+    level: opts.recordLogs ? "info" : "error",
+    ...(opts.recordLogs ? { sink: () => {} } : {}),
     secrets: ["fixture-secret"],
     db: store.db,
   });
@@ -203,6 +222,181 @@ async function completeRetry(data: Fixture, jobId: number) {
   return (await data.orchestrator.retry(jobId)).completed;
 }
 
+async function resolveNewEvent(data: Fixture, commentId: number) {
+  const body = "!RESOLVE\n$(malformed) & echo should-not-run";
+  data.github.addComment({
+    id: commentId,
+    inReplyToId: 500,
+    path: "feature.txt",
+    diffHunk: "@@ -1 +1 @@",
+    body,
+    authorLogin: "developer",
+    createdAt: `2026-08-27T00:0${commentId - 500}:00.000Z`,
+    prNumber: 27,
+  });
+  const [queued] = await data.orchestrator.handleEvent(data.repository, {
+    ...data.event,
+    commentId,
+    body,
+    observedAt: `2026-08-27T00:0${commentId - 500}:00.000Z`,
+  });
+  if (!queued) throw new Error("the event queued no job");
+  return queued.completed;
+}
+
+function moveHeadDuringAgentRun(data: Fixture, conflict?: "resolve" | "leave") {
+  const originalRun = data.executor.run.bind(data.executor);
+  let movedHead = "";
+  data.executor.run = async (options) => {
+    const result = await originalRun(options);
+    const feature = join(options.cwd, "feature.txt");
+    if (data.executor.runs.length === 1) {
+      if (conflict) writeFileSync(feature, "local review fix\n");
+      movedHead = await pushCommit(
+        data.gitRepo.sourcePath,
+        data.gitRepo.headBranch,
+        "feature.txt",
+        "concurrent update\n",
+        "concurrent update",
+      );
+      const pr = await data.github.getPullRequest("acme", "widgets", 27);
+      data.github.addPullRequest({ ...pr, headSha: movedHead });
+    } else if (conflict === "resolve") {
+      writeFileSync(feature, "local review fix\nconcurrent update\n");
+      await git(["add", "--", "feature.txt"], { cwd: options.cwd });
+    }
+    return result;
+  };
+  return () => movedHead;
+}
+
+test("a conflicted merge reuses the attempt's executor and publishes the validated resolution", async () => {
+  const data = await setup("files-modified", {
+    recordLogs: true,
+    validationCommands: [[process.execPath, "-e", "process.stdout.write('checked')"]],
+  });
+  const movedHead = moveHeadDuringAgentRun(data, "resolve");
+
+  const result = await resolveEvent(data);
+  assert.equal(result.kind, "completed");
+  if (result.kind !== "completed") throw new Error("recovered publication did not finish");
+  const sha = result.value.commitSha;
+  assert.equal(data.executor.runs.length, 2);
+  const [initial, recovery] = data.executor.runs.map((run) => run.options);
+  assert.ok(initial && recovery);
+  for (const key of ["cwd", "dataDir", "model", "provider", "effort", "env"] as const) {
+    assert.equal(recovery[key], initial[key]);
+  }
+  assert.match(recovery.prompt, /Please address this review/);
+  assert.ok(recovery.prompt.includes(CONFLICT_START));
+  assert.match(recovery.prompt, /UU feature\.txt[\s\S]*local review fix[\s\S]*concurrent update/);
+  assert.equal(await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch), sha);
+  const merge = await git(["show", "-s", "--format=%P%n%s", sha], { cwd: initial.cwd });
+  assert.match(
+    merge.stdout,
+    new RegExp(`^[a-f0-9]+ ${movedHead()}\\nMerge remote head .*comment 501`),
+  );
+  assert.equal(
+    readFileSync(join(initial.cwd, "feature.txt"), "utf8"),
+    "local review fix\nconcurrent update\n",
+  );
+  assert.equal(data.github.replies.length, 1);
+  assert.ok(data.github.replies[0]?.body.includes(`Resolved in commit ${sha}`));
+  assert.match(data.github.replies[0]!.body, /Recovered .* resolving merge conflicts/);
+  const attempt = data.store.db.prepare("SELECT id, commit_sha, pushed FROM attempts").get() as {
+    id: number;
+    commit_sha: string;
+    pushed: number;
+  };
+  assert.equal(attempt.commit_sha, sha);
+  assert.equal(attempt.pushed, 1);
+  assert.deepEqual(data.store.db.prepare("SELECT seq FROM validation_runs ORDER BY seq").all(), [
+    { seq: 1 },
+  ]);
+  const events = data.store.db
+    .prepare(
+      "SELECT event FROM log_entries WHERE attempt_id = ? AND event LIKE 'publication recovery %' ORDER BY id",
+    )
+    .all(attempt.id);
+  assert.deepEqual(events, [
+    { event: "publication recovery merge started" },
+    { event: "publication recovery merge conflicted" },
+    { event: "publication recovery agent re-invocation" },
+    { event: "publication recovery agent exited" },
+    { event: "publication recovery revalidating" },
+    { event: "publication recovery retry push" },
+  ]);
+  data.store.close();
+});
+
+test("failed validation after a clean merge keeps the remote unchanged", async () => {
+  const data = await setup("files-modified", {
+    validationCommands: [
+      [
+        process.execPath,
+        "-e",
+        `if (require('node:fs').readFileSync('feature.txt', 'utf8').includes('concurrent')) process.exit(1)`,
+      ],
+    ],
+  });
+  const movedHead = moveHeadDuringAgentRun(data);
+  await assert.rejects(() => resolveEvent(data), /validation-failed/);
+  assert.equal(data.executor.runs.length, 1);
+  const attempt = data.store.db.prepare("SELECT * FROM attempts").get() as {
+    failure_reason: string;
+    pushed: number;
+    workspace_path: string;
+  };
+  assert.equal(attempt.failure_reason, "validation-failed");
+  assert.equal(attempt.pushed, 0);
+  assert.equal(await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch), movedHead());
+  assert.equal(await mergeInProgress(attempt.workspace_path), true);
+  const validations = data.store.db
+    .prepare("SELECT exit_code, output_ref FROM validation_runs ORDER BY seq")
+    .all() as { exit_code: number; output_ref: string }[];
+  assert.deepEqual(
+    validations.map((row) => row.exit_code),
+    [1],
+  );
+  assert.equal(new Set(validations.map((row) => row.output_ref)).size, 1);
+  assert.match(data.github.replies[0]!.body, /validation-failed.*No changes were pushed/);
+  data.store.close();
+});
+
+test("unresolved merge conflicts exhaust recovery and are left for inspection", async () => {
+  const data = await setup("files-modified");
+  const movedHead = moveHeadDuringAgentRun(data, "leave");
+  await assert.rejects(() => resolveEvent(data), /head-changed/);
+  assert.equal(data.executor.runs.length, 4);
+  const workspace = data.executor.runs[0]!.options.cwd;
+  assert.deepEqual(await unmergedEntries(workspace), ["UU feature.txt"]);
+  assert.equal(await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch), movedHead());
+  assert.match(data.github.replies[0]!.body, /head-changed.*No changes were pushed/);
+  data.store.close();
+});
+
+test("cancellation at the retry push boundary records a local commit and no push", async () => {
+  const data = await setup("files-modified");
+  const movedHead = moveHeadDuringAgentRun(data);
+  data.logger.cancelAt = "publication recovery retry push";
+  data.logger.cancel = (jobId) => assert.equal(data.orchestrator.cancel(jobId), true);
+
+  assert.equal((await resolveEvent(data)).kind, "cancelled");
+  const attempt = data.store.db.prepare("SELECT * FROM attempts").get() as {
+    outcome: string;
+    failure_reason: string | null;
+    commit_sha: string;
+    pushed: number;
+  };
+  assert.equal(attempt.outcome, "cancelled");
+  assert.equal(attempt.failure_reason, null);
+  assert.equal(attempt.pushed, 0);
+  assert.equal(attempt.commit_sha, await headSha(data.executor.runs[0]!.options.cwd));
+  assert.equal(await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch), movedHead());
+  assert.deepEqual(data.github.replies, []);
+  data.store.close();
+});
+
 test("production lifecycle reconstructs context, validates, pushes, replies, and records the timeline", async () => {
   const data = await setup("files-modified");
   const result = await resolveEvent(data);
@@ -249,7 +443,7 @@ test("a successful adopted attempt publishes from the foreign checkout and relea
     workspace_path: string;
     adopted: number;
   };
-  assert.equal(resolve(attempt.workspace_path), resolve(data.foreignPath));
+  assert.equal(realpathSync(attempt.workspace_path), realpathSync(data.foreignPath));
   assert.equal(attempt.adopted, 1);
   assert.equal(readAdoptionClaim(claimPath), undefined);
   assert.equal(await currentBranch(data.foreignPath), data.gitRepo.headBranch);
@@ -358,13 +552,7 @@ type CancelledAttempt = {
   workspace_path: string | null;
 };
 
-/**
- * Job 52 (2026-09-04): the cancel arrived at 18:39 while the attempt sat in
- * publishing and the push went out at 18:42 regardless, because the signal was
- * only ever consulted before validation. The stop now reaches the one stage
- * whose consequences leave the machine.
- */
-test("a cancel during publishing stops before the commit and is not a publication failure", async () => {
+test("a cancel after candidate validation keeps the commit private and is not a publication failure", async () => {
   const data = await setup("files-modified");
   data.logger.cancelAt = "validation completed";
   data.logger.cancel = (jobId) => {
@@ -382,17 +570,19 @@ test("a cancel during publishing stops before the commit and is not a publicatio
     .prepare("SELECT * FROM attempts WHERE id = ?")
     .get(queued.attemptId) as CancelledAttempt;
   assert.equal(attempt.outcome, "cancelled");
-  assert.equal(attempt.commit_sha, null);
+  assert.ok(attempt.commit_sha);
   assert.equal(attempt.pushed, 0);
+  assert.ok(attempt.workspace_path);
+  assert.equal(await headSha(attempt.workspace_path), attempt.commit_sha);
+  assert.deepEqual(await statusEntries(attempt.workspace_path), []);
   // A cancel is not a judgement about the work: no precondition is named and
   // nothing is reported to the pull request.
   assert.equal(attempt.failure_stage, null);
   assert.equal(attempt.failure_reason, null);
   assert.deepEqual(data.github.replies, []);
-  // The agent's edits survive uncommitted, as any cancelled attempt's do.
-  assert.equal(attempt.has_uncommitted_changes, 1);
-  // Taken effect at the boundary, not deferred until publishing finished of
-  // its own accord: the timeline stops inside the stage it was cancelled in.
+  // Candidate validation follows the local commit, so cancellation keeps that
+  // commit private rather than leaving the edits uncommitted.
+  assert.equal(attempt.has_uncommitted_changes, 0);
   const timeline = data.store.db
     .prepare("SELECT status FROM status_events WHERE job_id = ? ORDER BY id")
     .all(queued.jobId) as { status: string }[];
@@ -429,16 +619,7 @@ test("a cancel between the commit and the push keeps the commit and never pushes
   data.store.close();
 });
 
-/**
- * The retry path has not had to reason about a workspace holding a local
- * commit ahead of origin before, because a cancelled attempt could never
- * produce one. It needs no new branch of its own: preparation already
- * recognises a clean workspace ahead of the recorded head and fast-forward
- * pushes that commit, so the retry finishes the commit that exists instead of
- * creating a second one. The agent then finds nothing left to change, which is
- * the honest outcome — the work was already done and is now published.
- */
-test("retrying an attempt cancelled with an unpushed commit reuses that commit", async () => {
+test("retrying an attempt cancelled with an unpushed commit revalidates fresh work", async () => {
   const data = await setup("files-modified");
   data.logger.cancelAt = "commit created";
   data.logger.cancel = (jobId) => {
@@ -453,9 +634,19 @@ test("retrying an attempt cancelled with an unpushed commit reuses that commit",
   assert.ok(cancelled.commit_sha);
 
   data.logger.cancelAt = undefined;
-  await assert.rejects(() => completeRetry(data, queued.jobId));
+  const retried = await completeRetry(data, queued.jobId);
+  assert.equal(retried.kind, "completed");
+  const published = await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch);
+  const retryAttempt = data.store.db
+    .prepare("SELECT commit_sha, pushed FROM attempts WHERE attempt_number = 2")
+    .get() as { commit_sha: string; pushed: number };
+  assert.equal(retryAttempt.pushed, 1);
+  assert.equal(published, retryAttempt.commit_sha);
+  const retainedRef = `refs/gremlyn/retained-attempts/${queued.attemptId}`;
   assert.equal(
-    await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch),
+    (
+      await git(["rev-parse", retainedRef], { cwd: join(data.gitRepo.workspaceRoot, "pr-27") })
+    ).stdout.trim(),
     cancelled.commit_sha,
   );
   const subjects = (
@@ -464,13 +655,9 @@ test("retrying an attempt cancelled with an unpushed commit reuses that commit",
   assert.deepEqual(
     subjects.split(/\r?\n/u).filter((line) => line.startsWith("Resolve review feedback")),
     [resolutionCommitMessage(501)],
-    "the retry created a second resolution commit instead of reusing the first",
+    "only the validated retry should be present on the remote",
   );
-  const retryAttempt = data.store.db
-    .prepare("SELECT failure_reason, commit_sha FROM attempts WHERE job_id = ? ORDER BY id DESC")
-    .get(queued.jobId) as { failure_reason: string | null; commit_sha: string | null };
-  assert.equal(retryAttempt.failure_reason, "no-changes");
-  assert.equal(retryAttempt.commit_sha, null);
+  assert.equal(data.executor.runs.length, 2);
   data.store.close();
 });
 
@@ -731,6 +918,127 @@ test("retry resumes edits from an attempt blocked by a failing validation comman
   data.store.close();
 });
 
+test("a real validation failure retains same-head edits and diagnostics for retry", async () => {
+  const validation = [
+    process.execPath,
+    "-e",
+    "const fs = require('node:fs'); const actual = fs.readFileSync('resolved.txt', 'utf8'); if (actual !== 'corrected\\n') { console.log('FAIL: expected corrected fix'); process.exitCode = 1; }",
+  ];
+  const data = await setup("files-modified", { validationCommands: [validation] });
+  const originalRun = data.executor.run.bind(data.executor);
+  data.executor.run = async (options) => {
+    const retry = data.executor.runs.length > 0;
+    if (retry) {
+      assert.equal(readFileSync(join(options.cwd, "resolved.txt"), "utf8"), "resolved\n");
+      assert.match(options.prompt, /already contains uncommitted edits from a previous attempt/);
+      assert.match(options.prompt, /FAIL: expected corrected fix/);
+      assert.ok(
+        options.prompt.indexOf(INHERITED_FAILURE_START) > options.prompt.indexOf(CONTEXT_END),
+        "validation output must remain outside the untrusted review context",
+      );
+    }
+    const result = await originalRun(options);
+    if (retry) writeFileSync(join(options.cwd, "resolved.txt"), "corrected\n", "utf8");
+    return result;
+  };
+
+  await assert.rejects(() => resolveEvent(data), /validation-failed/);
+  const job = data.store.db.prepare("SELECT id FROM jobs").get() as { id: number };
+  const first = data.store.db
+    .prepare(
+      `SELECT id, commit_sha, head_sha_at_prepare, has_uncommitted_changes, pushed, workspace_path
+       FROM attempts WHERE attempt_number = 1`,
+    )
+    .get() as {
+    id: number;
+    commit_sha: string;
+    head_sha_at_prepare: string;
+    has_uncommitted_changes: number;
+    pushed: number;
+    workspace_path: string;
+  };
+  assert.equal(first.head_sha_at_prepare, data.initialSha);
+  assert.equal(first.has_uncommitted_changes, 1);
+  assert.equal(first.pushed, 0);
+  assert.equal(await headSha(first.workspace_path), data.initialSha);
+  assert.ok((await statusEntries(first.workspace_path)).length > 0);
+  assert.equal(await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch), data.initialSha);
+  assert.equal(
+    (
+      await git(["rev-parse", `refs/gremlyn/retained-attempts/${first.id}`], {
+        cwd: first.workspace_path,
+      })
+    ).stdout.trim(),
+    first.commit_sha,
+  );
+  const failedRun = data.store.db
+    .prepare("SELECT exit_code, output_ref FROM validation_runs WHERE attempt_id = ?")
+    .get(first.id) as { exit_code: number; output_ref: string };
+  assert.equal(failedRun.exit_code, 1);
+  const artifact = JSON.parse(readFileSync(failedRun.output_ref, "utf8")) as {
+    stdout: string;
+  };
+  assert.match(artifact.stdout, /FAIL: expected corrected fix/);
+
+  const retried = await completeRetry(data, job.id);
+  assert.equal(retried.kind, "completed");
+  assert.equal(data.executor.runs.length, 2);
+  assert.notEqual(
+    await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch),
+    data.initialSha,
+  );
+  data.store.close();
+});
+
+test("candidate-integrity diagnostics are inherited by the same-head retry", async () => {
+  const validation = [
+    process.execPath,
+    "-e",
+    "const fs = require('node:fs'); if (fs.readFileSync('feature.txt', 'utf8') === 'feature work\\n') { fs.writeFileSync('feature.txt', 'mutated by validator\\n'); }",
+  ];
+  const data = await setup("files-modified", { validationCommands: [validation] });
+  const originalRun = data.executor.run.bind(data.executor);
+  data.executor.run = async (options) => {
+    const retry = data.executor.runs.length > 0;
+    if (retry) {
+      assert.equal(readFileSync(join(options.cwd, "feature.txt"), "utf8"), "feature work\n");
+      assert.match(options.prompt, /Candidate integrity check failed/);
+      assert.match(options.prompt, /tracked files changed in the isolated candidate/);
+    }
+    const result = await originalRun(options);
+    if (retry) writeFileSync(join(options.cwd, "feature.txt"), "integrity fixed\n", "utf8");
+    return result;
+  };
+
+  await assert.rejects(() => resolveEvent(data), /validation-failed/);
+  const job = data.store.db.prepare("SELECT id FROM jobs").get() as { id: number };
+  const failedAttempt = data.store.db
+    .prepare("SELECT id FROM attempts WHERE attempt_number = 1")
+    .get() as { id: number };
+  const validationRow = data.store.db
+    .prepare("SELECT exit_code, output_ref FROM validation_runs WHERE attempt_id = ?")
+    .get(failedAttempt.id) as { exit_code: number; output_ref: string };
+  assert.equal(validationRow.exit_code, 1);
+  const artifact = JSON.parse(readFileSync(validationRow.output_ref, "utf8")) as {
+    exitCode: number;
+    validationFailure: { kind: string; diagnostic: string };
+  };
+  assert.equal(artifact.exitCode, 0);
+  assert.equal(artifact.validationFailure.kind, "candidate-integrity");
+  assert.match(artifact.validationFailure.diagnostic, /tracked files changed/);
+
+  const retried = await completeRetry(data, job.id);
+  assert.equal(retried.kind, "completed");
+  const rows = data.store.db
+    .prepare("SELECT exit_code FROM validation_runs ORDER BY attempt_id")
+    .all() as { exit_code: number }[];
+  assert.deepEqual(
+    rows.map((row) => row.exit_code),
+    [1, 0],
+  );
+  data.store.close();
+});
+
 test("a fresh attempt is never told it inherited a validation failure", async () => {
   const data = await setup("files-modified");
   assert.equal((await resolveEvent(data)).kind, "completed");
@@ -889,8 +1197,24 @@ test("retry preserves a dirty workspace that moved beyond the prior recorded hea
   data.store.close();
 });
 
+// Seed the fail-fast outcome written before publication could recover a moved head.
+function simulateLegacyHeadChange(data: Fixture) {
+  const readPullRequest = data.github.getPullRequest.bind(data.github);
+  let blocked = false;
+  data.github.getPullRequest = async (...args) => {
+    const pr = await readPullRequest(...args);
+    const hasMoved = pr.headSha !== data.initialSha;
+    if (hasMoved && !blocked) {
+      blocked = true;
+      throw new StageFailure("publishing", "head-changed");
+    }
+    return pr;
+  };
+}
+
 test("retry after head-changed quarantines stranded work and refreshes to the moved head", async () => {
   const data = await setup("files-modified");
+  simulateLegacyHeadChange(data);
   // Race the first attempt: the agent's edits land, then the pull request head
   // moves both on the git remote and in the GitHub view before publication.
   const originalRun = data.executor.run.bind(data.executor);
@@ -945,8 +1269,180 @@ test("retry after head-changed quarantines stranded work and refreshes to the mo
   data.store.close();
 });
 
+test("retry after a rewritten-head block preserves the rejected commit and republishes only fresh validated work", async () => {
+  const data = await setup("files-modified");
+  const preparedHead = await pushCommit(
+    data.gitRepo.sourcePath,
+    data.gitRepo.headBranch,
+    "before-resolution.txt",
+    "prepared head\n",
+    "advance before resolution",
+  );
+  const before = await data.github.getPullRequest("acme", "widgets", 27);
+  data.github.addPullRequest({ ...before, headSha: preparedHead });
+  const originalRun = data.executor.run.bind(data.executor);
+  data.executor.run = async (options) => {
+    const result = await originalRun(options);
+    if (data.executor.runs.length === 1) {
+      execFileSync(
+        "git",
+        ["update-ref", `refs/heads/${data.gitRepo.headBranch}`, data.initialSha],
+        {
+          cwd: data.gitRepo.remotePath,
+        },
+      );
+      const pr = await data.github.getPullRequest("acme", "widgets", 27);
+      data.github.addPullRequest({ ...pr, headSha: data.initialSha });
+    } else if (data.executor.runs.length === 2) {
+      assert.equal(
+        await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch),
+        data.initialSha,
+      );
+    }
+    return result;
+  };
+
+  await assert.rejects(() => resolveEvent(data), /head-changed/);
+  const job = data.store.db.prepare("SELECT id FROM jobs").get() as { id: number };
+  const first = data.store.db
+    .prepare("SELECT id, commit_sha, workspace_path FROM attempts WHERE attempt_number = 1")
+    .get() as { id: number; commit_sha: string; workspace_path: string };
+  assert.equal(await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch), data.initialSha);
+
+  const retried = await completeRetry(data, job.id);
+  assert.equal(retried.kind, "completed");
+  const published = await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch);
+  assert.notEqual(published, first.commit_sha);
+  assert.equal(
+    (await git(["rev-parse", `${published}^`], { cwd: first.workspace_path })).stdout.trim(),
+    data.initialSha,
+  );
+  assert.equal(
+    (
+      await git(["rev-parse", `refs/gremlyn/retained-attempts/${first.id}`], {
+        cwd: first.workspace_path,
+      })
+    ).stdout.trim(),
+    first.commit_sha,
+  );
+  assert.equal(data.executor.runs.length, 2);
+  data.store.close();
+});
+
+test("a new job after a hook-modified-tree block validates a fresh candidate before publishing", async () => {
+  const validation = [
+    process.execPath,
+    "-e",
+    "if (require('node:fs').readFileSync('feature.txt', 'utf8').includes('hook changed')) process.exit(1)",
+  ];
+  const data = await setup("files-modified", { validationCommands: [validation] });
+  const originalRun = data.executor.run.bind(data.executor);
+  let movedHead = "";
+  data.executor.run = async (options) => {
+    const result = await originalRun(options);
+    if (data.executor.runs.length === 1) {
+      movedHead = await pushCommit(
+        data.gitRepo.sourcePath,
+        data.gitRepo.headBranch,
+        "concurrent.txt",
+        "remote update\n",
+        "concurrent update",
+      );
+      const pr = await data.github.getPullRequest("acme", "widgets", 27);
+      data.github.addPullRequest({ ...pr, headSha: movedHead });
+    } else if (data.executor.runs.length === 2) {
+      assert.equal(await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch), movedHead);
+    }
+    return result;
+  };
+  const hooks = join(data.gitRepo.root, "hooks");
+  const marker = join(data.gitRepo.root, "hook-already-mutated");
+  mkdirSync(hooks);
+  writeFileSync(
+    join(hooks, "pre-commit"),
+    `#!/bin/sh\nif [ ! -e '${marker}' ]; then printf 'hook changed\\n' > feature.txt; git add feature.txt; touch '${marker}'; fi\n`,
+    { mode: 0o755 },
+  );
+  data.logger.onInfo = (event) => {
+    if (event === "publication recovery merge completed") {
+      execFileSync("git", ["config", "core.hooksPath", hooks], {
+        cwd: join(data.gitRepo.workspaceRoot, "pr-27"),
+      });
+    }
+  };
+
+  await assert.rejects(() => resolveEvent(data), /workspace-invalid/);
+  const first = data.store.db
+    .prepare("SELECT id, commit_sha, workspace_path FROM attempts WHERE attempt_number = 1")
+    .get() as { id: number; commit_sha: string; workspace_path: string };
+  assert.equal(await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch), movedHead);
+
+  const next = await resolveNewEvent(data, 502);
+  assert.equal(next.kind, "completed");
+  const published = await remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch);
+  assert.notEqual(published, first.commit_sha);
+  assert.equal(
+    (await git(["rev-parse", `${published}^`], { cwd: first.workspace_path })).stdout.trim(),
+    movedHead,
+  );
+  assert.equal(
+    (
+      await git(["rev-parse", `refs/gremlyn/retained-attempts/${first.id}`], {
+        cwd: first.workspace_path,
+      })
+    ).stdout.trim(),
+    first.commit_sha,
+  );
+  assert.equal(data.executor.runs.length, 2);
+  data.store.close();
+});
+
+test("deletion during retained-commit reconciliation never recreates the branch", async () => {
+  const data = await setup("files-modified");
+  const preparedHead = await pushCommit(
+    data.gitRepo.sourcePath,
+    data.gitRepo.headBranch,
+    "before-resolution.txt",
+    "prepared head\n",
+    "advance before resolution",
+  );
+  const before = await data.github.getPullRequest("acme", "widgets", 27);
+  data.github.addPullRequest({ ...before, headSha: preparedHead });
+  const originalRun = data.executor.run.bind(data.executor);
+  data.executor.run = async (options) => {
+    const result = await originalRun(options);
+    if (data.executor.runs.length === 1) {
+      execFileSync(
+        "git",
+        ["update-ref", `refs/heads/${data.gitRepo.headBranch}`, data.initialSha],
+        {
+          cwd: data.gitRepo.remotePath,
+        },
+      );
+      const pr = await data.github.getPullRequest("acme", "widgets", 27);
+      data.github.addPullRequest({ ...pr, headSha: data.initialSha });
+    }
+    return result;
+  };
+  data.logger.onInfo = (event) => {
+    if (event === "unpublished commit retained; refreshing to current head") {
+      execFileSync("git", ["update-ref", "-d", `refs/heads/${data.gitRepo.headBranch}`], {
+        cwd: data.gitRepo.remotePath,
+      });
+    }
+  };
+
+  await assert.rejects(() => resolveEvent(data), /head-changed/);
+  const job = data.store.db.prepare("SELECT id FROM jobs").get() as { id: number };
+  await assert.rejects(() => completeRetry(data, job.id), /target-branch-deleted/);
+  await assert.rejects(remoteSha(data.gitRepo.remotePath, data.gitRepo.headBranch));
+  assert.equal(data.executor.runs.length, 2);
+  data.store.close();
+});
+
 test("retry keeps content edits made to an already-dirty file after quarantine validation", async () => {
   const data = await setup("files-modified");
+  simulateLegacyHeadChange(data);
   const originalRun = data.executor.run.bind(data.executor);
   let movedHead = "";
   let moved = false;
@@ -1025,6 +1521,7 @@ test("retry keeps content edits made to an already-dirty file after quarantine v
 
 test("retry after head-changed preserves secret-bearing stranded patches byte-for-byte", async () => {
   const data = await setup("files-modified");
+  simulateLegacyHeadChange(data);
   const originalRun = data.executor.run.bind(data.executor);
   const workspacePath = join(data.gitRepo.workspaceRoot, "pr-27");
   const strandedContent = "stranded fixture-secret bytes\nsecond line\n";
@@ -1104,6 +1601,7 @@ test("retry after head-changed preserves secret-bearing stranded patches byte-fo
 
 test("retry after head-changed refuses to refresh when stranded binary or oversized bytes cannot be captured", async () => {
   const data = await setup("files-modified");
+  simulateLegacyHeadChange(data);
   const originalRun = data.executor.run.bind(data.executor);
   const workspacePath = join(data.gitRepo.workspaceRoot, "pr-27");
   const trackedBinary = Buffer.from([0, 1, 2, 255, 254]);
