@@ -217,9 +217,8 @@ paths` reports it (typically `C:/Users/<you>/.local/share/opencode`).
   (`openai/<model>`, your own OpenAI account). They are genuinely separate
   providers, not billing modes of one: OpenCode keeps a distinct credential
   for each, and their model rosters only partly overlap — Go alone serves
-  `longcat-2.0`, the `hy*` tiers and `qwen3.7`/`3.8`, while Zen
-  alone serves the Anthropic and most GPT tiers (1.18.29 also brought Zen
-  `glm-5.3`/`glm-5.3-flash`, previously Go-only). OpenAI is the one namespace
+  `longcat-2.5`, `glm-5.4`, `minimax-m4`, `step-5` and `qwen4-max`, while Zen
+  alone serves the Anthropic Claude Opus, Sonnet and Fable tiers and most GPT tiers. OpenAI is the one namespace
   OpenCode does not host: OpenCode logs into OpenAI directly — its login menu
   offers "OpenAI (ChatGPT Plus/Pro or API key)" — and those models bill to
   whichever of the two you authenticated, which is also why the picker shows
@@ -236,9 +235,11 @@ paths` reports it (typically `C:/Users/<you>/.local/share/opencode`).
   executor either way. OpenCode 2 adds reasoning effort as a `#variant` suffix
   to the model id; Gremlyn appends the repository's configured effort when it
   invokes the CLI. The bundled picker roster is a separate snapshot last
-  refreshed for OpenCode 1.18.32. `opencode models` currently returns no
-  entries in this checkout, so that roster has not been refreshed for v2;
-  custom provider entries remain available for model ids you know are enabled.
+  refreshed for OpenCode 2.2.7. Without a Zen login, `opencode models` lists
+  only Zen's free models, so the Zen roster comes from OpenCode's model catalog
+  (models.dev) filtered to the ids Zen's model endpoint serves; the Go and
+  OpenAI rosters are pasted from `opencode models`. Custom provider entries
+  remain available for model ids you know are enabled.
 - **Provider/executor pairing**: A Cline repository configured with the
   `opencode` provider is refused per attempt, before its workspace is prepared.
   Cline's OpenCode provider runs tools inside a long-lived server whose working

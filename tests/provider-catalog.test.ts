@@ -48,8 +48,8 @@ test("bundled provider catalog exposes current Cline, Codex, and OpenCode choice
   assert.ok(opencode.models.some((model) => model.id === "opencode/claude-sonnet-5"));
   // The whole `opencode models opencode` surface, not a shortlist: a repo can
   // be pointed at any Zen model without falling back to "Custom provider".
-  assert.equal(opencode.models.length, 79);
-  assert.equal(new Set(opencode.models.map((model) => model.id)).size, 79);
+  assert.equal(opencode.models.length, 92);
+  assert.equal(new Set(opencode.models.map((model) => model.id)).size, 92);
   assert.ok(opencode.models.some((model) => model.id === "opencode/gpt-6-sol"));
   assert.ok(opencode.models.some((model) => model.id === "opencode/deepseek-v4.1-flash"));
   assert.ok(!opencode.models.some((model) => model.id === "opencode/union-alpha"));
@@ -72,23 +72,23 @@ test("bundled provider catalog exposes current Cline, Codex, and OpenCode choice
   // The whole `opencode models` Go surface, on the pinned release.
   assert.equal(opencodeGo.defaultModelId, "opencode-go/kimi-k3");
   assert.ok(opencodeGo.models.every((model) => model.id.startsWith("opencode-go/")));
-  assert.equal(opencodeGo.models.length, 40);
-  assert.equal(new Set(opencodeGo.models.map((model) => model.id)).size, 40);
+  assert.equal(opencodeGo.models.length, 32);
+  assert.equal(new Set(opencodeGo.models.map((model) => model.id)).size, 32);
   assert.ok(opencodeGo.models.some((model) => model.id === "opencode-go/grok-4.7"));
-  assert.ok(opencodeGo.models.some((model) => model.id === "opencode-go/omen-alpha"));
+  assert.ok(opencodeGo.models.some((model) => model.id === "opencode-go/longcat-2.5"));
   assert.ok(!opencodeGo.models.some((model) => model.id === "opencode-go/union-alpha"));
   // Go's roster is not Zen's: models reachable only through the subscription
   // are exactly what the Zen-only catalog left unselectable. (glm-5.3 used to
   // be Go-only; since the 1.18.29 roster Zen serves it too, so it is no longer
-  // in this list.)
+  // in this list. Likewise qwen3.8-max and hy4 joined Zen by the 2.2.7 roster.)
   const zenIds = new Set(opencode.models.map((model) => model.id.split("/").at(-1)));
   for (const goOnly of [
-    "deepseek-flash",
-    "longcat-2.0",
-    "hy3",
-    "omen-alpha",
-    "qwen3.7-max",
-    "qwen3.8-max",
+    "longcat-2.5",
+    "glm-5.4",
+    "minimax-m4",
+    "step-5",
+    "qwen3.7-plus",
+    "qwen4-max",
   ]) {
     assert.ok(
       opencodeGo.models.some((model) => model.id === `opencode-go/${goOnly}`),
@@ -96,18 +96,22 @@ test("bundled provider catalog exposes current Cline, Codex, and OpenCode choice
     );
     assert.ok(!zenIds.has(goOnly), `${goOnly} is Go-only; Zen must not list it`);
   }
-  // Every Go model comes with the subscription, so the badge is uniform
-  // rather than derived from Zen's `-free` suffix (which Go never uses).
-  assert.ok(opencodeGo.models.every((model) => model.tier === "subscribed"));
-  assert.ok(!opencodeGo.models.some((model) => model.id.endsWith("-free")));
+  // Go models come with the subscription, so they take a uniform badge; the
+  // few Go ids with Zen's `-free` suffix keep the free badge that suffix names.
+  assert.ok(
+    opencodeGo.models.every((model) =>
+      model.id.endsWith("-free") ? model.tier === "free" : model.tier === "subscribed",
+    ),
+  );
+  assert.ok(opencodeGo.models.some((model) => model.id === "opencode-go/subq-savant-1.4-free"));
   // OpenCode logs into the operator's own OpenAI account as a third namespace
   // on the same configured service, so it shares the kind for the same reason
   // Go does.
   assert.deepEqual(openai.kinds, ["opencode"]);
   assert.equal(openai.defaultModelId, "openai/gpt-5.6-sol");
   assert.ok(openai.models.every((model) => model.id.startsWith("openai/")));
-  assert.equal(openai.models.length, 19);
-  assert.equal(new Set(openai.models.map((model) => model.id)).size, 19);
+  assert.equal(openai.models.length, 50);
+  assert.equal(new Set(openai.models.map((model) => model.id)).size, 50);
   assert.ok(openai.models.some((model) => model.id === "openai/gpt-6-sol"));
   assert.ok(openai.models.some((model) => model.id === "openai/gpt-6-luna-fast"));
   // One namespace serves both ChatGPT-subscription and API-key installations,
@@ -138,10 +142,10 @@ test("OpenCode namespaces survive a live Cline feed refresh", async () => {
   assert.equal(snapshot.source, "cline-api");
   const go = snapshot.providers.find((provider) => provider.id === "opencode-go");
   assert.ok(go);
-  assert.equal(go.models.length, 40);
+  assert.equal(go.models.length, 32);
   const openai = snapshot.providers.find((provider) => provider.id === "openai");
   assert.ok(openai);
-  assert.equal(openai.models.length, 19);
+  assert.equal(openai.models.length, 50);
 });
 
 test("model names humanize dashed version suffixes and known initialisms", () => {
@@ -153,7 +157,7 @@ test("model names humanize dashed version suffixes and known initialisms", () =>
   // Anthropic ids dash their decimals; without the fix these read "Haiku 4 5".
   assert.equal(nameOf("opencode/claude-haiku-4-5"), "Claude Haiku 4.5");
   assert.equal(nameOf("opencode/claude-opus-4-8"), "Claude Opus 4.8");
-  assert.equal(nameOf("opencode/glm-5.2"), "GLM 5.2");
+  assert.equal(nameOf("opencode/glm-5.3"), "GLM 5.3");
   assert.equal(nameOf("opencode/gpt-5.6-sol"), "GPT 5.6 Sol");
   assert.equal(nameOf("opencode/gpt-6-astra"), "GPT 6 Astra");
   // A hyphen between a digit and a letter is still a word break.
@@ -167,7 +171,7 @@ test("OpenCode Go model names humanize the same way", () => {
   assert.equal(nameOf("opencode-go/glm-5.3-flash"), "GLM 5.3 Flash");
   assert.equal(nameOf("opencode-go/kimi-k3"), "Kimi K3");
   assert.equal(nameOf("opencode-go/qwen3.8-max"), "Qwen3.8 Max");
-  assert.equal(nameOf("opencode-go/hy4-preview"), "Hy4 Preview");
+  assert.equal(nameOf("opencode-go/hy4-flash"), "Hy4 Flash");
 });
 
 test("OpenAI model names humanize the same way, including the -fast variants", () => {
@@ -176,10 +180,10 @@ test("OpenAI model names humanize the same way, including the -fast variants", (
   const nameOf = (id: string) => openai.models.find((model) => model.id === id)?.name;
   assert.equal(nameOf("openai/gpt-5.6-sol"), "GPT 5.6 Sol");
   assert.equal(nameOf("openai/gpt-5.6-sol-fast"), "GPT 5.6 Sol Fast");
-  assert.equal(nameOf("openai/gpt-5.4-mini-fast"), "GPT 5.4 Mini Fast");
+  assert.equal(nameOf("openai/gpt-6.1-sol-ultrafast"), "GPT 6.1 Sol Ultrafast");
   assert.equal(nameOf("openai/gpt-6-astra"), "GPT 6 Astra");
   assert.equal(nameOf("openai/gpt-6-sol-fast"), "GPT 6 Sol Fast");
-  assert.equal(nameOf("openai/gpt-5.3-codex-spark"), "GPT 5.3 Codex Spark");
+  assert.equal(nameOf("openai/gpt-6-luna-healthcare-fast"), "GPT 6 Luna Healthcare Fast");
 });
 
 /**
