@@ -46,9 +46,10 @@ export const CLINE_FEATURED_MODELS_URL = "https://api.cline.bot/api/v1/ai/cline/
  * EXPECTED_OPENCODE_VERSION, and deliberately absent from `pin.ts`'s
  * `docPins`: an automated pin bump must not re-date this claim, because only a
  * human re-pasting the lists can make it true again. `pin:sync` only verifies
- * the executor surface and never changes this snapshot marker. The last
- * refreshed roster was captured for 1.18.32; OpenCode 2.0.16 returned no model
- * ids in the current checkout, so the old snapshot remains explicitly dated.
+ * the executor surface and never changes this snapshot marker. The rosters
+ * were last refreshed against OpenCode 2.2.7, whose `opencode models` lists
+ * ids again (2.0.16 returned none, so the 1.18.32 snapshot outlived the v2
+ * upgrade until then).
  *
  * The source version records when each snapshot was refreshed, not a guarantee
  * that every id remains available: OpenCode serves these rosters dynamically,
@@ -58,7 +59,7 @@ export const CLINE_FEATURED_MODELS_URL = "https://api.cline.bot/api/v1/ai/cline/
  * live catalogs, which would fail on OpenCode's schedule rather than on a
  * change to this repository.
  */
-export const OPENCODE_ROSTER_VERSION = "1.18.32";
+export const OPENCODE_ROSTER_VERSION = "2.2.7";
 
 export interface ProviderModelOption {
   id: string;
@@ -241,11 +242,18 @@ const FALLBACK_FEED: Required<FeaturedFeed> = {
 };
 
 /**
- * The `opencode/<model>` ids OpenCode's pay-as-you-go Zen gateway serves,
- * verbatim from OpenCode's Zen model endpoint for OPENCODE_ROSTER_VERSION.
+ * The `opencode/<model>` ids OpenCode's pay-as-you-go Zen gateway serves for
+ * OPENCODE_ROSTER_VERSION. `opencode models` lists only Zen's free models
+ * until a Zen credential is stored, so this roster is the ids OpenCode's model
+ * catalog (models.dev) lists as current for the `opencode` provider that Zen's
+ * `/zen/v1/models` endpoint also serves. The endpoint alone would add
+ * embedding, image, speech and video models no coding agent can drive; the
+ * catalog alone would add ids the gateway no longer serves. For the Go
+ * namespace, which is logged in here, the same catalog filter reproduces
+ * `opencode models` exactly.
+ *
  * OpenCode also accepts other configured providers folded into the same `-m`
- * argument (e.g.
- * `anthropic/claude-opus-5`), but those depend on each installation's own
+ * argument (e.g. `anthropic/claude-opus-5`), but those depend on each installation's own
  * `opencode auth login` state, so only the namespaces OpenCode's own login
  * menu offers are enumerated here (see OPENCODE_GO_MODEL_IDS and
  * OPENCODE_OPENAI_MODEL_IDS for the others); the "Custom provider" path
@@ -256,40 +264,43 @@ const FALLBACK_FEED: Required<FeaturedFeed> = {
  * paste of the command's output rather than 60-odd descriptions to invent.
  */
 const OPENCODE_ZEN_MODEL_IDS: readonly string[] = [
+  "opencode/amazon-ergo-1.0",
   "opencode/big-pickle",
   "opencode/claude-fable-5",
   "opencode/claude-fable-5-1",
+  "opencode/claude-fable-5-2",
   "opencode/claude-haiku-4-5",
+  "opencode/claude-haiku-5-5",
   "opencode/claude-opus-4-5",
   "opencode/claude-opus-4-6",
   "opencode/claude-opus-4-7",
   "opencode/claude-opus-4-8",
   "opencode/claude-opus-5",
   "opencode/claude-opus-5-5",
-  "opencode/claude-sonnet-4",
-  "opencode/claude-sonnet-4-5",
   "opencode/claude-sonnet-4-6",
   "opencode/claude-sonnet-5",
-  "opencode/deepseek-v4-flash",
-  "opencode/deepseek-v4-flash-free",
-  "opencode/deepseek-v4-flash-vision-exp",
+  "opencode/claude-sonnet-5-5",
   "opencode/deepseek-v4-pro",
   "opencode/deepseek-v4.1-flash",
-  "opencode/gemini-3-flash",
-  "opencode/gemini-3.1-pro",
+  "opencode/deepseek-v4.1-flash-fast",
+  "opencode/deepseek-v4.1-flash-free",
+  "opencode/deepseek-v4.1-flash-ultra-fast",
+  "opencode/flint-v1.1-free",
   "opencode/gemini-3.5-flash",
   "opencode/gemini-3.5-flash-lite",
   "opencode/gemini-3.6-flash",
   "opencode/gemini-3.7-flash",
   "opencode/gemini-3.8-flash",
-  "opencode/glm-5",
-  "opencode/glm-5.1",
-  "opencode/glm-5.2",
+  "opencode/gemini-4-argon",
+  "opencode/gemini-4-carbon",
+  "opencode/gemini-4-hydrogen",
+  "opencode/gemini-4-neon",
+  "opencode/gemini-helium",
   "opencode/glm-5.3",
+  "opencode/glm-5.3-fast",
   "opencode/glm-5.3-flash",
   "opencode/gpt-5",
   "opencode/gpt-5-codex",
-  "opencode/gpt-5-nano",
   "opencode/gpt-5.1",
   "opencode/gpt-5.1-codex",
   "opencode/gpt-5.1-codex-max",
@@ -310,88 +321,90 @@ const OPENCODE_ZEN_MODEL_IDS: readonly string[] = [
   "opencode/gpt-6-astra",
   "opencode/gpt-6-luna",
   "opencode/gpt-6-sol",
+  "opencode/gpt-6.1-sol",
+  "opencode/gpt-6.2-astra",
+  "opencode/gpt-6.2-sol",
+  "opencode/gpt-6.3-astra",
   "opencode/grok-4.5",
   "opencode/grok-4.6",
   "opencode/grok-4.7",
   "opencode/grok-build-0.1",
-  "opencode/jev-1.13",
-  "opencode/jev-1.13-free",
-  "opencode/kimi-k2.5",
-  "opencode/kimi-k2.6",
-  "opencode/kimi-k2.7-code",
+  "opencode/hy4",
+  "opencode/hy4-flash-free",
+  "opencode/iceman-free",
   "opencode/kimi-k3",
-  "opencode/ling-3.0-flash-fin-free",
-  "opencode/mimo-v2.5-free",
+  "opencode/kimi-k3.1-pro",
+  "opencode/kimi-k3.1-pro-fast",
   "opencode/mimo-v2.6-flash-free",
   "opencode/minimax-m2.5",
   "opencode/minimax-m2.7",
   "opencode/minimax-m3",
+  "opencode/minimax-m3.1-flash",
+  "opencode/mistral-large-4",
+  "opencode/muse-ember-1.0",
+  "opencode/muse-ember-1.1",
+  "opencode/muse-ember-1.1-free",
   "opencode/muse-spark-1.2",
-  "opencode/muse-spark-1.2-contributor-free",
   "opencode/muse-spark-1.3",
-  "opencode/muse-spark-1.3-contributor-free",
-  "opencode/nemotron-3-ultra-free",
+  "opencode/muse-wonder-1.0",
   "opencode/nemotron-3.5-lightning-free",
+  "opencode/nemotron-3.5-super-vl",
+  "opencode/nemotron-3.5-super-vl-free",
   "opencode/qwen3.5-plus",
   "opencode/qwen3.6-plus",
   "opencode/qwen3.8-flash",
+  "opencode/qwen3.8-max",
+  "opencode/qwen3.8-omni-flash",
+  "opencode/subq-savant-1.4-free",
 ];
 
 /**
  * The `opencode-go/<model>` ids the OpenCode Go subscription serves, verbatim
- * from its model endpoint for OPENCODE_ROSTER_VERSION.
+ * from `opencode models` for OPENCODE_ROSTER_VERSION.
  *
  * Go is its own provider, not a billing mode of Zen: OpenCode's credential
  * store carries a distinct `opencode-go` credential beside the `opencode` one.
  * The rosters overlap, and Go has subscription-only models such
- * as `longcat-2.0`, `hy3`, and the Qwen 3.7/3.8 tiers.
+ * as `longcat-2.5`, `glm-5.4`, `minimax-m4`, `step-5`, and `qwen4-max`.
  */
 const OPENCODE_GO_MODEL_IDS: readonly string[] = [
-  "opencode-go/deepseek-flash",
-  "opencode-go/deepseek-v4-flash",
-  "opencode-go/deepseek-v4-flash-vision-exp",
+  "opencode-go/beam-contributor",
+  "opencode-go/claude-haiku-5-5",
   "opencode-go/deepseek-v4-pro",
   "opencode-go/deepseek-v4.1-flash",
-  "opencode-go/glm-5",
-  "opencode-go/glm-5.1",
-  "opencode-go/glm-5.2",
+  "opencode-go/deepseek-v4.1-flash-fast",
+  "opencode-go/gemini-4-argon",
   "opencode-go/glm-5.3",
+  "opencode-go/glm-5.3-fast",
   "opencode-go/glm-5.3-flash",
+  "opencode-go/glm-5.4",
   "opencode-go/gpt-5.6-luna",
-  "opencode-go/grok-4.5",
-  "opencode-go/grok-4.6",
+  "opencode-go/gpt-6-luna",
   "opencode-go/grok-4.7",
-  "opencode-go/hy3",
-  "opencode-go/hy3-preview",
-  "opencode-go/hy4-preview",
-  "opencode-go/kimi-k2.5",
-  "opencode-go/kimi-k2.6",
-  "opencode-go/kimi-k2.7-code",
+  "opencode-go/hy4",
+  "opencode-go/hy4-flash",
+  "opencode-go/iceman-contributor-free",
   "opencode-go/kimi-k3",
-  "opencode-go/longcat-2.0",
-  "opencode-go/mimo-v2-omni",
-  "opencode-go/mimo-v2-pro",
-  "opencode-go/mimo-v2.5",
-  "opencode-go/mimo-v2.5-pro",
+  "opencode-go/kimi-k3.1-pro",
+  "opencode-go/kimi-k3.1-pro-fast",
+  "opencode-go/longcat-2.5",
   "opencode-go/mimo-v2.6-flash",
   "opencode-go/mimo-v2.6-pro",
-  "opencode-go/minimax-m2.5",
-  "opencode-go/minimax-m2.7",
   "opencode-go/minimax-m3",
-  "opencode-go/muse-spark-1.2-contributor",
-  "opencode-go/muse-spark-1.3-contributor",
-  "opencode-go/omen-alpha",
-  "opencode-go/qwen3.5-plus",
-  "opencode-go/qwen3.6-plus",
-  "opencode-go/qwen3.7-max",
+  "opencode-go/minimax-m3.1-flash",
+  "opencode-go/minimax-m4",
+  "opencode-go/muse-ember-1.1",
   "opencode-go/qwen3.7-plus",
   "opencode-go/qwen3.8-flash",
   "opencode-go/qwen3.8-max",
+  "opencode-go/qwen4-max",
+  "opencode-go/step-5",
+  "opencode-go/subq-savant-1.4-free",
 ];
 
 /**
  * The `openai/<model>` ids OpenCode serves from the operator's own OpenAI
- * account, aligned with OpenCode's OpenAI model catalog for OPENCODE_ROSTER_VERSION.
+ * account, verbatim from `opencode models` for OPENCODE_ROSTER_VERSION.
  *
  * Unlike Zen and Go, this namespace is not an OpenCode gateway: OpenCode logs
  * into OpenAI directly ("OpenAI (ChatGPT Plus/Pro or API key)" in its login
@@ -399,36 +412,68 @@ const OPENCODE_GO_MODEL_IDS: readonly string[] = [
  * Because one namespace covers both auth modes, no tier badge is derived here
  * — marking these "subscribed" the way Go's roster is would misdescribe an
  * API-key installation, and OpenCode reports nothing that distinguishes the
- * two. Fast-mode variants are listed separately as OpenCode exposes them.
+ * two. Fast, flex, ultrafast and healthcare variants are listed separately as
+ * OpenCode exposes them.
  */
 const OPENCODE_OPENAI_MODEL_IDS: readonly string[] = [
-  "openai/gpt-5.3-codex-spark",
-  "openai/gpt-5.4",
-  "openai/gpt-5.4-fast",
-  "openai/gpt-5.4-mini",
-  "openai/gpt-5.4-mini-fast",
-  "openai/gpt-5.5",
-  "openai/gpt-5.5-fast",
+  "openai/gpt-5.6-cyber",
   "openai/gpt-5.6-luna",
   "openai/gpt-5.6-luna-fast",
+  "openai/gpt-5.6-luna-flex",
   "openai/gpt-5.6-sol",
   "openai/gpt-5.6-sol-fast",
+  "openai/gpt-5.6-sol-flex",
   "openai/gpt-5.6-terra",
   "openai/gpt-5.6-terra-fast",
+  "openai/gpt-5.6-terra-flex",
   "openai/gpt-6-astra",
   "openai/gpt-6-astra-fast",
+  "openai/gpt-6-astra-flex",
+  "openai/gpt-6-astra-healthcare",
+  "openai/gpt-6-astra-healthcare-fast",
+  "openai/gpt-6-astra-ultrafast",
+  "openai/gpt-6-cyber",
   "openai/gpt-6-luna",
   "openai/gpt-6-luna-fast",
+  "openai/gpt-6-luna-flex",
+  "openai/gpt-6-luna-healthcare",
+  "openai/gpt-6-luna-healthcare-fast",
   "openai/gpt-6-sol",
   "openai/gpt-6-sol-fast",
+  "openai/gpt-6-sol-flex",
+  "openai/gpt-6.1-sol",
+  "openai/gpt-6.1-sol-fast",
+  "openai/gpt-6.1-sol-flex",
+  "openai/gpt-6.1-sol-healthcare",
+  "openai/gpt-6.1-sol-healthcare-fast",
+  "openai/gpt-6.1-sol-ultrafast",
+  "openai/gpt-6.1-terra",
+  "openai/gpt-6.1-terra-fast",
+  "openai/gpt-6.1-terra-flex",
+  "openai/gpt-6.1-terra-healthcare",
+  "openai/gpt-6.1-terra-healthcare-fast",
+  "openai/gpt-6.2-astra",
+  "openai/gpt-6.2-astra-fast",
+  "openai/gpt-6.2-astra-healthcare",
+  "openai/gpt-6.2-astra-healthcare-fast",
+  "openai/gpt-6.2-astra-ultrafast",
+  "openai/gpt-6.2-sol",
+  "openai/gpt-6.2-sol-fast",
+  "openai/gpt-6.2-sol-healthcare",
+  "openai/gpt-6.2-sol-healthcare-fast",
+  "openai/gpt-6.2-sol-ultrafast",
+  "openai/gpt-6.3-astra",
+  "openai/gpt-6.3-astra-fast",
+  "openai/gpt-6.3-astra-healthcare",
+  "openai/gpt-6.3-astra-healthcare-fast",
 ];
 
 /**
  * OpenCode exposes no per-model descriptions over the CLI, so the badge is the
  * one thing worth deriving: the `-free` suffix is Zen's own no-cost marker and
- * is what an operator actually scans that list for. Go's roster carries no
- * such suffix — every model on it is covered by the subscription — so its
- * entries take a uniform tier via `includedTier` instead.
+ * is what an operator actually scans that list for. Every Go model without it is
+ * covered by the subscription, so those entries take `includedTier`; the few
+ * Go ids that carry the `-free` suffix keep the free badge the suffix names.
  */
 function opencodeModels(
   ids: readonly string[],
