@@ -1,34 +1,41 @@
 # Gremlyn
 
-Gremlyn is a local PR-resolution orchestrator. It polls configured GitHub repositories for an authorized `!RESOLVE` reply on an inline review thread, prepares an isolated git checkout, runs Cline, independently validates the result, pushes a normal commit to the existing PR branch, and replies with the outcome. The developer's normal checkout is never modified. Context: I normally use 5.6 SOL HIGH in chat mode to review my PR's since it doesn't incur weekly usage; this is the invariant I try to create gremlyn around. Would I be extending this to the whole implementation pipeline? Maybe, but I treat the ideation (explore and proposal), first run implementation(apply) and the output corrections (PR, feedback and subsequent changes) as 3 separate processes that shouldn't be time locked.
+Gremlyn runs locally and turns GitHub review feedback into a commit on the
+existing PR branch. To request a fix, reply to an inline review thread with
+`!RESOLVE` at the start of a line from an account listed in `allowed_authors`.
 
-Automatic workspace reclamation is opt-in. It only considers deterministic `pr-N` directories beneath configured workspace roots, and retains active, recent, dirty, or indeterminate workspaces. Review the decisions without deleting anything before enabling it:
+Gremlyn polls for authorized replies, prepares a separate workspace by default,
+and runs the repository's configured agent (Cline or OpenCode). It checks the
+changes, runs any configured validation commands, and pushes only if the checks
+pass. It reports the outcome in the same thread.
 
-```powershell
-npm run setup -- reclaim --preview --config .\gremlyn.yaml
-```
+I built Gremlyn for the part of development that comes after review. I use
+5.6 SOL HIGH in chat mode to review my PRs and keep planning, implementation,
+and follow-up fixes on separate schedules.
 
-Set `workspace_reclamation.enabled: true` and adjust `minimum_age_seconds` only after reviewing the preview. Every reclamation and refusal is recorded in the operator audit.
+[Install](#install) · [Configure](#configure-with-the-setup-cli) ·
+[Start](#start-and-verify-connectivity) · [Troubleshoot](#troubleshooting)
 
-Artifact retention is separately opt-in. Set `artifact_retention.enabled: true`
-to trim terminal-job output, validation files, and per-attempt state after
-`maximum_age_seconds` or when the combined `maximum_total_bytes` ceiling is
-exceeded. Trimming is oldest-first and never removes artifacts for a live job;
-the job view labels files that are no longer retained.
+## Screenshots
 
-Foreign branch holders are cloned into the configured workspace root by default.
-Set a repository's `adopt_worktree: true` only when you explicitly want a clean,
-validated operator checkout to be used in place; dirty or claimed checkouts are
-left untouched and cloned instead. Adopted attempts are marked in the console.
+The dashboard shows polling health, available capacity, and the jobs running,
+queued, or recently completed. Both screenshots use sample data.
+
+![Gremlyn dashboard with one running job, one queued job, and one failed job](assets/screenshots/dashboard.png)
+
+Open a job to compare agent activity with the execution log. Here, `npm test`
+failed, so Gremlyn blocked publication. The **Retry** button starts another attempt.
+
+![Job detail for PR 12 showing agent edits, failed validation, and the Retry button](assets/screenshots/job.png)
 
 ## Requirements
 
 - Windows 10/11 with PowerShell (WSL is not required), or [macOS setup](docs/macos.md)
 - Node.js 22 or newer and npm 10 or newer
 - Git 2.x
-- Cline CLI 3.0.74, already authenticated with the provider used by your configured model
-  (both agent CLIs are version-pinned; `npm start` keeps the pins current — see
-  [Keeping the agent CLI pins current](#keeping-the-agent-cli-pins-current))
+- Cline CLI 3.0.74, [OpenCode](#opencode) 2.2.7, or both. Install and authenticate
+  each agent declared in your configuration with its model provider.
+  See [Keeping the agent CLI pins current](#keeping-the-agent-cli-pins-current).
 - A dedicated GitHub account and token for Gremlyn
 
 The GitHub token should have only the repository permissions needed to read pull
@@ -64,6 +71,11 @@ npm run setup -- --repo C:/code/your-repo --yes `
   --no-validation
 ```
 
+Replace the provider and model placeholders with values supported by your agent.
+The examples use `--no-validation` to skip repository validation commands.
+Omit that flag to use the proposed checks or specify each check with
+`--validation-command`.
+
 Omit `--yes` in an interactive PowerShell session to review each proposal. In a
 non-interactive shell, pass `--yes` to accept inferred owner/name, workspace,
 agent, effort, and validation-command proposals, or provide the corresponding
@@ -96,7 +108,7 @@ npm run verify:config -- --config .\gremlyn.yaml
 
 `verify` is on demand and does not become an `npm start` preflight. Startup
 behavior remains unchanged: `npm start -- .\gremlyn.yaml` performs the existing
-configuration, identity, Cline, data-directory, and console checks only.
+configuration, identity, agent CLI, data-directory, and console checks only.
 
 The three commands are aliases for the `setup`, `add-repo`, and `verify`
 subcommands in `src/setup/cli.ts`. Common flags are `--config`, `--yes`, and
@@ -469,6 +481,14 @@ Stop with `Ctrl+C`. Gremlyn marks jobs left in transient states as interrupted o
 
 If a previous run was interrupted by a reboot or power loss, Gremlyn reclaims its abandoned data-directory claim at startup, even when the old process ID has been reused. A claim from a running instance still prevents a second instance from starting. If a claim cannot be reclaimed automatically, run `npm run setup -- unlock .gremlyn` from the Gremlyn directory after checking the reported owner.
 
+### When the PR branch changes during a run
+
+If another commit lands before Gremlyn can push, Gremlyn merges the updated
+branch into its local work and can ask the agent to resolve conflicts. It
+reruns validation on the combined changes before pushing. Publication has a
+limit of three rounds, including the initial attempt. Gremlyn stops if the
+branch history was rewritten and only pushes fast-forward updates.
+
 ### Terminal operation and browser-independent logs
 
 The browser is optional for observation: in supported interactive CMD,
@@ -645,6 +665,28 @@ credential: `npm run probe:agent -- --kind opencode --provider <id> --model <id>
 `start:built` runs compiled output and has no `prestart`; there, run
 `npm run pin:sync; npm run build` first.
 
+## Workspaces and retention
+
+If another checkout already holds the PR branch, Gremlyn clones the repository
+under the configured workspace root by default. Set `adopt_worktree: true`
+for a repository to let Gremlyn edit a clean, verified checkout in place.
+Gremlyn falls back to a clone for dirty or claimed checkouts. The console
+marks attempts that use an adopted checkout.
+
+Automatic workspace reclamation is opt-in. It only considers deterministic `pr-N` directories beneath configured workspace roots, and retains active, recent, dirty, or indeterminate workspaces. Review the decisions without deleting anything before enabling it:
+
+```powershell
+npm run setup -- reclaim --preview --config .\gremlyn.yaml
+```
+
+Set `workspace_reclamation.enabled: true` and adjust `minimum_age_seconds` only after reviewing the preview. Every reclamation and refusal is recorded in the operator audit.
+
+Artifact retention is separately opt-in. Set `artifact_retention.enabled: true`
+to trim terminal-job output, validation files, and per-attempt state after
+`maximum_age_seconds` or when the combined `maximum_total_bytes` ceiling is
+exceeded. Trimming is oldest-first and never removes artifacts for a live job;
+the job view labels files that are no longer retained.
+
 ## Development
 
 ```powershell
@@ -675,8 +717,10 @@ Tests use fixture GitHub clients, a fake agent, and temporary real git repositor
 - `managed-profile-corrupt`, `managed-materialize-failed`, or `managed-preflight-failed`: the captured OpenCode agent team could not be loaded, written into the attempt worktree, or proven effective before agent work — check the profile in the repository's **OpenCode agents** editor (dashboard **Configure agents**) and re-queue after fixing an invalid name, model, limit, or permission; a preflight failure means the generated primary or an enabled child did not become effective in the attempt's worktree. These are configuration failures, distinct from `agent-auth-failed`/`agent-billing-failed`: retrying the same invalid profile will not fix it.
 - `managed-session-discovery-failed`, `managed-child-unsettled`, or `managed-cleanup-failed`: a delegated child session could not be proven stopped, or generated agent files could not be removed — the attempt failed without validating or publishing, and the job detail shows the specific child session ids, outcomes, or failure detail; resolve the workspace via the console before reuse. A child Gremlyn could not confirm stopped is never treated as quiet.
 - `another Gremlyn instance is already using data directory`: stop the other process before starting a second instance against the same `data_dir`.
-- `workspace-dirty`, `workspace-conflicted`, or `workspace-corrupted`: inspect the per-PR workspace. Gremlyn preserves evidence and requires an explicit confirmed reset from the console, except that a retry may resume the attempt's own deterministic workspace when its recorded PR head still matches. That applies to an interrupted, cancelled, timed-out, or crashed-nonzero-exit agent, and to an attempt blocked at publication by a failing validation command — a retry of that last case resumes the edits and tells the agent which command rejected them, so there is no need to clean the workspace by hand first. Every other publication block (`no-changes`, `head-changed`, `pull-request-closed`, a conflicted or invalid workspace) still requires the manual route. A workspace quarantined by managed-attempt recovery at startup (its `recovery.json` names the attempt and workspace) is likewise barred from reuse and publication until the operator resolves or resets it.
-- `pull-request-closed`, `head-changed`, or `push-rejected`: refresh the PR state and retry deliberately. Gremlyn never force-pushes.
+- `workspace-dirty`, `workspace-conflicted`, or `workspace-corrupted` — inspect the per-PR workspace before confirming a reset in the console. If managed recovery recorded a quarantine in `recovery.json`, resolve or reset the workspace before reuse.
+- `validation-failed` — check the command output in the job detail. When the PR head still matches, a retry can resume the job's own edits and tell the agent which command failed. The same workspace can also be resumed after interruption, cancellation, timeout, or a nonzero agent exit.
+- `head-changed` — compare the current branch with the job's recorded head. If the head moved after a publication block or failed validation, Gremlyn can preserve eligible stale work separately and start fresh on the current head. Inspect any unresolved conflicts first.
+- `push-rejected` or `pull-request-closed` — confirm the PR is open and check the branch and Git push permissions before retrying.
 - Console returns `401`: sign in again at `/auth`; every job-data and action route requires the console token.
 - No command is detected: `!RESOLVE` must be at the start of a line (text after it on that line is ignored) in an inline review-comment thread, not a top-level PR conversation comment or quoted code.
 
